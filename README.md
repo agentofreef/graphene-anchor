@@ -91,3 +91,8 @@ GrapheneAnchor 是独立项目，与 GrapheneOS 官方项目无隶属关系。
 先定义并验证双机加密文件队列和强制在线授权的最小闭环。统一密钥授权能力应能支撑后续的电脑加密存储与应用数据场景，但不在现阶段承诺任何技术、架构、版本排期或具体代码。
 
 具体实现、性能指标、UI、协议、技术选型及更广泛的设备协同功能均留待后续讨论。安全基准不可因实现困难而被弱化。
+
+## 7. 技术参考与 AI Agent 指引
+
+- [GrapheneOS 官方技术参考与开发约束](docs/grapheneos-technical-reference.md)：官方资料索引、安全平台语义、负面验收矩阵。
+- [AGENTS.md](AGENTS.md)：AI Coding Agent 的必读上下文及安全审查要求。
