@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo-dark.svg">
+    <img src="assets/branding/logo.svg" width="144" height="144" alt="GrapheneAnchor logo">
+  </picture>
+</p>
+
 # GrapheneAnchor
 
 **One device. One root of trust.**
