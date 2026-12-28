@@ -103,3 +103,5 @@ GrapheneAnchor 是独立项目，与 GrapheneOS 官方项目无隶属关系。
 
 - [GrapheneOS 官方技术参考与开发约束](docs/grapheneos-technical-reference.md)：官方资料索引、安全平台语义、负面验收矩阵。
 - [AGENTS.md](AGENTS.md)：AI Coding Agent 的必读上下文及安全审查要求。
+
+- [品牌资源与平台图标](assets/branding/platforms/README.md)：macOS 与 Android / GrapheneOS 的 SVG、主题变体及图层使用说明。
