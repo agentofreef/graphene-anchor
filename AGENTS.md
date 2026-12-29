@@ -5,7 +5,7 @@
 开始任何设计、开发或代码审查前，必须阅读：
 
 1. [README.md](README.md)：产品目标、S0-01 唯一硬件信任根、S0-02 强制在线解密，以及用户确认的场景和边界。
-2. [GrapheneOS 官方技术参考与开发约束](docs/grapheneos-technical-reference.md)：官方资料阅读顺序、关键 API 的语义、失败条件、负面验收矩阵和交付说明模板。
+2. [GrapheneOS 技术参考与开发约束](docs/grapheneos-technical-reference.md)：区分 P0 实验与正式版、上游能力与项目要求，按 §3 的 T01–T13 核对失败路径。
 
 安全敏感功能必须核对目标 GrapheneOS/Android 版本的官方资料，区分上游能力、项目约束与实际验证证据。不得采用软件降级、持久化可复用解密秘密或离线授权绕过 S0。无法验证必要安全属性时，拒绝该能力并标明阻塞，而不是降低基准。
 

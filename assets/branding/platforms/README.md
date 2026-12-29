@@ -14,7 +14,7 @@
 
 - 源画布 1024 × 1024，背景填满正方形；预览中的圆角和边缘效果只用于示意。
 - 黑色标志前景：[foreground-black.svg](macos/foreground-black.svg)；白色标志前景：[foreground-white.svg](macos/foreground-white.svg)。Frost 合成稿另用灰黑色前景。
-- 将独立背景和前景纳入 Xcode / Icon Composer 时，由实际系统和设计工具处理平台遮罩、材质与外观模式；尚未创建 .icon、.icns 或 AppIcon 资产目录。
+- 将独立背景和前景纳入 Xcode / Icon Composer 时，由实际系统和设计工具处理平台遮罩、材质与外观模式。本目录只提供 SVG 源稿，不包含打包后的应用图标。
 - 参考 [Apple 图标指南](https://developer.apple.com/design/human-interface-guidelines/app-icons/) 与 [Icon Composer](https://developer.apple.com/documentation/xcode/creating-your-app-icon-using-icon-composer)。
 
 ## Android / GrapheneOS
