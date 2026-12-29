@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo-dark.svg">
+    <img src="assets/branding/logo.svg" width="144" height="144" alt="GrapheneAnchor logo">
+  </picture>
+</p>
+
 # GrapheneAnchor
 
 **One device. One root of trust.**
@@ -91,3 +98,11 @@ GrapheneAnchor 是独立项目，与 GrapheneOS 官方项目无隶属关系。
 先定义并验证双机加密文件队列和强制在线授权的最小闭环。统一密钥授权能力应能支撑后续的电脑加密存储与应用数据场景，但不在现阶段承诺任何技术、架构、版本排期或具体代码。
 
 具体实现、性能指标、UI、协议、技术选型及更广泛的设备协同功能均留待后续讨论。安全基准不可因实现困难而被弱化。
+
+## 7. 开发与设计参考
+
+- [GrapheneOS 技术参考与开发约束](docs/grapheneos-technical-reference.md)：官方资料索引、P0 实验与正式版的边界、13 项负面验收条件。
+- [AGENTS.md](AGENTS.md)：开发和审查前的必读资料与安全要求。
+- [双端开发流程](docs/engineering/SKILL_WORKFLOW.md)：Android 与 macOS 的分端验证和联调步骤。
+- [安全审查清单](docs/security/SECURITY_ENGINEERING.md)：威胁模型、明文生命周期、拒绝路径与证据要求。
+- [品牌资源与平台图标](assets/branding/platforms/README.md)：macOS 与 Android / GrapheneOS 的 SVG、主题变体及图层使用说明。
