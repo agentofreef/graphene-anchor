@@ -1,94 +1,30 @@
-# Security Engineering Guardrails
+# 安全变更审查清单
 
-## Status and scope
+涉及设备身份与配对、密钥、授权、存储、通信、明文或会话生命周期的变更，合并前须做安全审查。以 [README](../../README.md) 的 S0-01、S0-02 为准。按本次变更回答，注明不适用项及理由。
 
-These guardrails explain how engineering work must preserve the GrapheneAnchor security goals. They do not select cryptographic algorithms, define a protocol, or claim that the product has been implemented or audited.
+## 谁能取得什么？
 
-The canonical requirements are README S0-01 and S0-02. If this document conflicts with the README, the README wins until an explicitly reviewed product decision changes it.
+- [ ] **资产与边界**：沿一次请求标出指定的 GrapheneOS Pixel（安全机）、普通客户端、系统服务、存储和传输路径。谁能读取或修改密文、敏感元数据、设备身份和授权状态？
+- [ ] **攻击者**：分别考虑拿到客户端备份、控制运行中的客户端、篡改通信和攻破安全机。哪些假设在安全机丢失、重置或被控制时失效？哪些威胁未覆盖，为什么？
+- [ ] **唯一信任根（S0-01）**：长期根密钥是否只在指定 Pixel 的硬件保护范围内创建和使用？有无导出、备份、软件降级或恢复后门？授权结束后，客户端还剩什么能力，能否独立解密持久缓存？
+- [ ] **平台与密码接口**：依据哪份规范和哪个版本的官方文档核对密钥用途、参数、认证有效期、失效条件和硬件支持？不要自创密码原语或协议，也不要把调用成功当成硬件保护的证据。
+- [ ] **逐次授权（S0-02）**：每次新解密前，在哪里确认安全机仍在线、已解锁且批准了本次请求？如何核对设备、对象、操作和有效期？配对、同步、挂载或已建立会话都不能代替该检查。
 
-## Security design principles
+## 明文在哪里，留多久？
 
-1. **Keep trust boundaries explicit.** Identify the trusted GrapheneOS Pixel, each ordinary client, the operating system, storage, transport, and any optional infrastructure as separate trust domains.
-2. **Separate delivery from access.** Receiving or storing ciphertext must not imply authorization to decrypt it.
-3. **Authorize each new decryption.** The trusted device must be online, unlocked, and approve the relevant request. A pairing event, cached token, mounted volume, or previously opened session is not sufficient.
-4. **Minimize secret exposure.** Document where every key and plaintext value exists, for how long, and under which process/device boundary.
-5. **Isolate resources.** A grant for one object or operation must not silently grant access to other objects or operations.
-6. **Fail closed.** Missing identity, stale authorization, timeout, disconnection, malformed input, integrity failure, or uncertain state must deny new decryption.
-7. **Make revocation meaningful.** Specify what stops immediately, what happens to in-flight work, and what plaintext already delivered cannot be recalled.
-8. **Do not overclaim.** Hardware-backed key storage, biometric authentication, encrypted transport, and successful tests each provide specific protections; none alone proves the complete system meets S0.
+逐项记录密钥材料、临时解密能力和明文的持有设备、进程、存活时间及释放条件。默认不在普通客户端持久保存明文。
 
-## Required threat-model questions
+| 阶段 | 需要追踪的副本与动作 |
+| --- | --- |
+| 读取与显示 | 哪些内存副本、预读缓冲、缩略图、临时文件或缓存会产生？哪些会写入磁盘或备份？ |
+| 跨出应用 | 通知、任务快照、辅助功能、日志和崩溃报告能看到什么？复制到剪贴板、分享或导出是否由用户明确发起并单独授权？ |
+| 结束与恢复 | 取消、撤权、退出或进程被杀后，谁停止在途操作、释放能力、清理副本？重启后还有什么可读？ |
 
-For each security-sensitive feature, document:
+已显示、处理或导出的明文可能已被复制。撤权不能收回这些副本，也不能保证系统立即、彻底擦除内存。
 
-- What assets are protected (root key, derived keys, ciphertext, metadata, plaintext, device identity, authorization state)?
-- Who are the actors and what devices/processes do they control?
-- Can an attacker control or root an ordinary client, inspect its persistent storage, instrument its process, or replay/modify network traffic?
-- Is the trusted Pixel itself assumed uncompromised? What happens if it is lost, reset, locked, offline, or compromised?
-- What can a malicious local app, OS component, accessibility service, backup, log, crash report, clipboard, or media cache observe?
-- What is the trust boundary for pairing and device identity?
-- How is request freshness established? How are replay, duplicate, delayed, reordered, and concurrent requests handled?
-- How are object identity, authorization scope, expiry, and revocation bound together?
-- What happens during process death, reboot, app update, clock changes, network handoff, and partial file transfer?
-- Which threats are explicitly out of scope, and why?
+## 如何证明拒绝生效？
 
-## Android platform and cryptography API rules
-
-Before using an Android security API or cryptographic library:
-
-1. Identify the exact Android API level, device capability, OS build assumptions, library artifact, and library version.
-2. Read the official API documentation and the relevant library documentation or specification.
-3. Confirm key purpose, algorithm/mode, padding, key size, nonce/IV requirements, authentication-tag behavior, key exportability, hardware backing, StrongBox support, and failure modes as applicable.
-4. Confirm user-authentication requirements, authentication validity duration, lock-state behavior, invalidation behavior, and what happens after biometric enrollment or device credential changes.
-5. Confirm threading, lifecycle, process-death, and resource-cleanup behavior.
-6. Add tests for unsupported hardware, denied permission/authentication, key invalidation, corrupted ciphertext, wrong associated data, stale requests, and unavailable trusted device.
-7. Record the documentation source and tested environment.
-
-Never infer that a key is hardware-backed merely because it was created with Android Keystore. Query and verify the relevant security level and device capabilities. StrongBox is optional hardware support and must not be assumed present on every supported device.
-
-Do not roll custom cryptographic primitives or protocol constructions. Do not choose a primitive or library based only on a skill recommendation or a search snippet. A vetted library still requires correct use and review.
-
-## Plaintext and lifecycle review
-
-For every feature that can display or process plaintext, consider:
-- memory lifetime and copies;
-- temporary files and app caches;
-- thumbnails, previews, media buffers, and generated derivatives;
-- clipboard and share intents;
-- notifications, widgets, recents/task snapshots, and accessibility surfaces;
-- logs, analytics, crash reports, backups, and debugging output;
-- process death, lock, timeout, disconnect, and authorization revocation.
-
-The application should avoid persistent plaintext by default. Where plaintext must be displayed or processed, document the unavoidable exposure window and mitigations. Do not claim that memory can be perfectly or instantly wiped on a general-purpose operating system.
-
-## Security test expectations
-
-Tests should include both positive and negative cases. At minimum, map relevant changes to these scenarios:
-
-- no trusted device connection -> deny new decryption;
-- trusted device locked -> deny new decryption;
-- no explicit approval -> deny;
-- expired or revoked authorization -> deny subsequent decryption;
-- replayed or stale request -> reject;
-- request identity/object/scope mismatch -> reject;
-- modified or truncated ciphertext -> integrity failure;
-- one object's authorization does not unlock another object;
-- ordinary-client persistent storage copied to another device -> no independent decryption;
-- process death or network loss -> no silent fallback to offline decryption;
-- interrupted transfer resumes without falsely reporting completion or corrupting confirmed queue state.
-
-Tests provide evidence for specific properties; they are not a substitute for protocol analysis, independent security review, or cryptographic audit.
-
-## Security review record
-
-For each security-sensitive pull request, include:
-- affected S0 requirements;
-- trust boundaries and attacker assumptions;
-- key/plaintext locations and lifecycle;
-- authorization freshness and revocation behavior;
-- failure and denial behavior;
-- tests and environments actually exercised;
-- residual risks and open questions;
-- reviewer/approval status.
-
-If any design cannot demonstrate how it preserves S0-01 and S0-02, keep it as a proposal and do not merge it as a completed implementation.
+- [ ] 从[技术参考](../grapheneos-technical-reference.md) §3（T01–T13）选出相关编号。先跑一次合法请求作对照，再改变一个条件；覆盖审批中、批准后交付前和下一次读取等关键时点。
+- [ ] 锁屏、断连、超时、撤销、认证失败或状态不明时，默认拒绝新解密。检查并发、重放、乱序和迟到的结果是否绕过拒绝，重连或重启是否错误恢复旧权限。
+- [ ] 同时核对安全机的决定与客户端实际读到、写入或交付的内容。例如撤权后区分已预读的明文和后续新解密的内容，不能只看窗口是否关闭。
+- [ ] 按技术参考 §5 交付，按编号附可复现步骤和脱敏的预期与实测对照。列出未验证项、残余风险、独立审查人及结论。若与 S0 冲突或关键依据不足，保留为提案并请求决策，不按已满足 S0 验收。
