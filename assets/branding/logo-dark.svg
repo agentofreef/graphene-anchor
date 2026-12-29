@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">GrapheneAnchor</title>
+  <g fill="#F5F5F5">
+    <path fill-rule="evenodd" d="M128 17 220 73V183L128 239 36 183V73Z M128 34 51 81V175L128 222 205 175V81Z"/>
+    <path d="M120 56H136V176L183 148V165L128 198 73 165V148L120 176Z"/>
+  </g>
+</svg>
