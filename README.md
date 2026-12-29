@@ -103,4 +103,6 @@ GrapheneAnchor 是独立项目，与 GrapheneOS 官方项目无隶属关系。
 
 - [GrapheneOS 技术参考与开发约束](docs/grapheneos-technical-reference.md)：官方资料索引、P0 实验与正式版的边界、13 项负面验收条件。
 - [AGENTS.md](AGENTS.md)：开发和审查前的必读资料与安全要求。
+- [双端开发流程](docs/engineering/SKILL_WORKFLOW.md)：Android 与 macOS 的分端验证和联调步骤。
+- [安全审查清单](docs/security/SECURITY_ENGINEERING.md)：威胁模型、明文生命周期、拒绝路径与证据要求。
 - [品牌资源与平台图标](assets/branding/platforms/README.md)：macOS 与 Android / GrapheneOS 的 SVG、主题变体及图层使用说明。
