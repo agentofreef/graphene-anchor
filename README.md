@@ -105,4 +105,5 @@ GrapheneAnchor 是独立项目，与 GrapheneOS 官方项目无隶属关系。
 - [AGENTS.md](AGENTS.md)：开发和审查前的必读资料与安全要求。
 - [双端开发流程](docs/engineering/SKILL_WORKFLOW.md)：Android 与 macOS 的分端验证和联调步骤。
 - [安全审查清单](docs/security/SECURITY_ENGINEERING.md)：威胁模型、明文生命周期、拒绝路径与证据要求。
+- [macOS SwiftUI 设计与验收](docs/design/MACOS_SWIFTUI_UI_GUIDELINES.md)：授权状态、工作区冻结与恢复、文件交付和无障碍检查。
 - [品牌资源与平台图标](assets/branding/platforms/README.md)：macOS 与 Android / GrapheneOS 的 SVG、主题变体及图层使用说明。

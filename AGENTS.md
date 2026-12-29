@@ -11,4 +11,5 @@
 ## 按任务查阅
 
 - [双端开发流程](docs/engineering/SKILL_WORKFLOW.md)：按实际工程选择 Android 或 macOS 的实现和验证步骤，记录实际运行结果和未测项。
+- [macOS SwiftUI 指南](docs/design/MACOS_SWIFTUI_UI_GUIDELINES.md)：涉及 Mac 界面时，逐项核对授权、冻结与文件交付状态，并在运行时验证交互。
 - [安全审查清单](docs/security/SECURITY_ENGINEERING.md)：涉及密钥、身份、授权、通信、存储、明文或会话的改动必须独立审查。核对目标版本的官方资料，按技术参考 §3 选择 T01–T13 用例，按 §5 报告证据和风险。
