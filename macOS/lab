@@ -1,0 +1,128 @@
+#!/bin/bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+mode=${1:-}
+if [[ $mode == app && $# != 1 ]]; then
+    echo '用法：macOS/lab app' >&2
+    exit 1
+elif [[ $mode == quick ]]; then
+    if (( $# > 2 )); then
+        echo '用法：macOS/lab quick [路径.ipsw]' >&2
+        exit 1
+    fi
+    if (( $# == 2 )); then
+        "$here/lab" install --if-needed "$2"
+    fi
+    set -- quick
+fi
+
+build="$here/.build"
+umask 077
+if [[ -L "$build" ]]; then
+    echo "拒绝使用符号链接作为构建目录：$build" >&2
+    exit 1
+fi
+mkdir -p "$build"
+entitlements="$build/InstallationTool.entitlements"
+if [[ ! -f "$entitlements" ]]; then
+    archive=$(mktemp "$build/sample.XXXXXXXX")
+    trap 'rm -f "$archive"' EXIT
+    curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --max-time 60 \
+        https://docs-assets.developer.apple.com/published/bcec04487547/RunningMacOSInAVirtualMachineOnAppleSilicon.zip -o "$archive"
+    unzip -qn "$archive" InstallationTool.entitlements -d "$build"
+    rm -f "$archive"
+fi
+digest=$(shasum -a 256 "$entitlements" | cut -d ' ' -f 1)
+if [[ "$digest" != 5d95521eb14d3cce9af386b484a3c01d767df8681e56d277d999a8f2fa1aa85b ]]; then
+    echo 'Apple sample entitlements have changed; refusing to sign.' >&2
+    exit 1
+fi
+
+flags=(-swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library)
+if [[ $mode == install ]]; then
+    name=InstallLab
+    sources=("$here"/{Machine,EncryptedDisk,Installer,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift)
+    flags+=(-D LAB_INSTALLER)
+    shift
+else
+    name=GrapheneAnchorLab
+    sources=("$here"/*.swift)
+fi
+binary="$build/$name"
+if [[ -L "$binary" || -L "$binary.sdk" ]]; then
+    echo "拒绝使用符号链接作为编译缓存：$binary" >&2
+    exit 1
+fi
+sdk=$(xcrun --sdk macosx --show-sdk-version)
+for source in "${sources[@]}" "$here/lab" "$here/Resources/Info.plist"; do
+    if [[ ! -x "$binary" || "$source" -nt "$binary" || ! -f "$binary.sdk" || $(<"$binary.sdk") != "$sdk" ]]; then
+        output=$(mktemp "$build/$name.XXXXXXXX")
+        trap 'rm -f "$output"' EXIT
+        if [[ $name == GrapheneAnchorLab ]]; then
+            flags+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$here/Resources/Info.plist")
+        fi
+        if (( ${sdk%%.*} >= 27 )); then
+            flags+=(-D LAB_GUEST_PROVISIONING)
+        fi
+        xcrun swiftc -O "${flags[@]}" "${sources[@]}" -o "$output"
+        grants=$(mktemp "$build/entitlements.XXXXXXXX")
+        cp "$entitlements" "$grants"
+        /usr/bin/plutil -insert com\\.apple\\.security\\.network\\.client -bool YES "$grants"
+        if [[ $name == GrapheneAnchorLab ]]; then
+            /usr/bin/plutil -insert com\\.apple\\.security\\.network\\.server -bool YES "$grants"
+        fi
+        codesign -f -s - --identifier "local.grapheneanchor.$name" --entitlements "$grants" "$output"
+        rm -f "$grants"
+        mv -f "$output" "$binary"
+        printf '%s\n' "$sdk" > "$binary.sdk"
+        break
+    fi
+done
+if [[ $mode == p0-check && $# == 1 ]]; then
+    for check in protocol-check guard-check vault-check memory-check; do
+        "$binary" "$check"
+    done
+    echo '本机自检结束；不等价于真机、客机内应用或休眠验收。'
+    exit 0
+fi
+if [[ $mode != app ]]; then
+    exec "$binary" "$@"
+fi
+
+verify_app() {
+    codesign --verify --deep --strict -R='identifier "local.grapheneanchor.GrapheneAnchorLab" and info[GrapheneAnchorLabBuilder] = "macOS/lab" and entitlement[com.apple.security.virtualization] exists' "$1"
+}
+
+app="$here/GrapheneAnchor Lab.app"
+stage=$(mktemp -d "$build/app.XXXXXXXX")
+product="$stage/${app##*/}"
+previous="$stage/previous.app"
+trap '[[ -e "$previous" ]] || rm -rf "$stage"' EXIT
+contents="$product/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources"
+cp -X "$here/Resources/Info.plist" "$contents/Info.plist"
+cp -X "$here/Resources/AppIcon.icns" "$contents/Resources/AppIcon.icns"
+cp -X "$binary" "$stage/$name"
+codesign --verify --strict -R="identifier \"local.grapheneanchor.$name\"" "$stage/$name"
+mv "$stage/$name" "$contents/MacOS/$name"
+codesign -f -s - --preserve-metadata=entitlements "$product"
+verify_app "$product"
+
+if [[ -e "$app" || -L "$app" ]]; then
+    if [[ -L "$app" || ! -d "$app" ]] || ! verify_app "$app" ||
+        [[ $(cd "$app" && find -s .) != "$(cd "$product" && find -s .)" ]]; then
+        echo "目标不是完整的 lab 构建产物，拒绝覆盖：$app" >&2
+        exit 1
+    fi
+    mv "$app" "$previous"
+fi
+if ! mv -n "$product" "$here/" || [[ -e "$product" ]]; then
+    if [[ -d "$previous" && ! -e "$app" && ! -L "$app" ]]; then
+        mv "$previous" "$app"
+    fi
+    echo "无法发布应用：$app" >&2
+    exit 1
+fi
+rm -rf "$previous"
+printf '%s\n' "$app"

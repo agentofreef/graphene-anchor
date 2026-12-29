@@ -1,0 +1,134 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+mode=${1-start}
+if (( $# > 1 )) || [[ $mode != start && $mode != pair ]]; then
+    fail '用法：./android/lab [start] 启动审批端；./android/lab pair 显式配对。'
+fi
+
+here=$(cd "$(dirname "$0")" && pwd)
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+adb="$ANDROID_HOME/platform-tools/adb"
+avd=GrapheneAnchor_Lab
+app=local.grapheneanchor.phone
+[[ -x $adb ]] || fail "找不到 Android SDK 的 adb：$adb"
+
+probe() {
+    /usr/bin/perl -e 'alarm 10; exec @ARGV or die $!' "$adb" "$@"
+}
+
+serial=
+transport=
+find_avd() {
+    local devices candidate state details name bound selected=
+    devices=$(probe devices -l) || fail '无法列出 Android 设备。'
+    while read -r candidate state details; do
+        [[ $candidate =~ ^emulator-[0-9]+$ && $state == device ]] || continue
+        name=$(probe -s "$candidate" emu avd name 2>/dev/null | tr -d '\r') || continue
+        [[ ${name%%$'\n'*} == "$avd" ]] || continue
+        [[ -z $selected ]] || fail "有多个 $avd 实例，拒绝选择。"
+        [[ $details =~ (^|[[:space:]])transport_id:([1-9][0-9]*)($|[[:space:]]) ]] ||
+            fail "$avd 缺少有效的 adb transport_id，拒绝连接。"
+        selected=${BASH_REMATCH[2]}
+        [[ -z $transport || ( $transport == "$selected" && $serial == "$candidate" ) ]] ||
+            fail "$avd 的 adb 连接已更改，拒绝切换设备。"
+        bound=$(probe -t "$selected" get-serialno) || fail "无法确认 $avd 的 adb 连接。"
+        [[ ${bound%$'\r'} == "$candidate" ]] || fail "$avd 的 adb 连接与设备不符。"
+        serial=$candidate
+    done <<< "$devices"
+    [[ -z $transport || -n $selected ]] || fail "$avd 的 adb 连接已断开。"
+    transport=$selected
+}
+
+phone() {
+    [[ -n $transport ]] || fail "未找到运行中的 ${avd}，请先执行 ./android/lab。"
+    "$adb" -t "$transport" "$@"
+}
+
+if [[ $mode == pair ]]; then
+    find_avd
+    [[ -n $serial ]] || fail "请先执行 ./android/lab 启动 ${avd}。"
+    home=${CFFIXED_USER_HOME:-$HOME}
+    support="$home/Library/Application Support"
+    library="$support/GrapheneAnchorLab"
+    for directory in "$home" "$home/Library" "$support" "$library"; do
+        [[ ! -L $directory ]] || fail "拒绝通过符号链接配对：$directory"
+    done
+    mkdir -p "$library"
+    cd -P "$library"
+    [[ -O . ]] || fail "配对目录不属于当前用户：$library"
+    chmod 700 .
+    temporary=$(mktemp .phone.pin.XXXXXXXX)
+    trap 'rm -f "$temporary"' EXIT
+    phone exec-out run-as "$app" cat files/phone.pin > "$temporary" || fail '无法读取公开配对材料。'
+    [[ $(wc -c < "$temporary") -eq 97 && $(od -An -tu1 -j32 -N1 "$temporary") -eq 4 ]] || fail '配对材料格式错误。'
+    p256_spki=3059301306072a8648ce3d020106082a8648ce3d030107034200
+    { printf '%s' "$p256_spki" | xxd -r -p; tail -c 65 "$temporary"; } |
+        /usr/bin/openssl ec -pubin -inform DER -noout 2>/dev/null || fail '配对公钥无效。'
+    if [[ -e phone.pin || -L phone.pin ]]; then
+        [[ ! -L phone.pin && -f phone.pin && -O phone.pin && $(stat -f '%l:%Lp' phone.pin) == 1:600 ]] ||
+            fail '已有 phone.pin 不是独立的私有文件，拒绝配对。'
+        cmp -s "$temporary" phone.pin || fail '配对材料已改变或损坏，拒绝覆盖已有 phone.pin。'
+        echo "配对材料一致，未改动：$library/phone.pin"
+    else
+        ln -n "$temporary" phone.pin || fail '无法安全保存 phone.pin。'
+        echo "已保存 $avd 的公开配对材料：$library/phone.pin"
+    fi
+    echo '首次登记：Android「连接设置」→「手动登记（含模拟器）」→ Mac「重置并重新登记…」→「请求重新登记」（保留绑定）。核对手机资料 ID、Mac 签名 ID 和本次 8 位核对码，一致才在 Android 点「登记设备」。已登记请在 Mac 点「解锁」。'
+    exit 0
+fi
+
+export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
+gradle=${GRADLE_BIN:-}
+if [[ -z $gradle ]]; then
+    for binary in "$HOME"/.gradle/wrapper/dists/gradle-9.5.1-bin/*/gradle-9.5.1/bin/gradle; do
+        if [[ -x $binary ]]; then gradle=$binary; break; fi
+    done
+fi
+[[ -x $gradle ]] || fail '找不到 Gradle 9.5.1 缓存，请设置 GRADLE_BIN 指向 Gradle 可执行文件。'
+
+find_avd
+if [[ -z $serial ]]; then
+    emulator="$ANDROID_HOME/emulator/emulator"
+    avds=$("$emulator" -list-avds) || fail '无法列出 Android 模拟器。'
+    if ! grep -Fxq "$avd" <<< "$avds"; then
+        echo "创建专用模拟器 ${avd}（Android 36，Google APIs，arm64-v8a）…"
+        printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$avd" -k 'system-images;android-36;google_apis;arm64-v8a'
+    fi
+    echo "启动 ${avd}…"
+    nohup "$emulator" -avd "$avd" -no-snapshot </dev/null >/dev/null 2>&1 &
+fi
+
+echo "等待 $avd 完成启动…"
+deadline=$((SECONDS + 180))
+while :; do
+    if [[ -n $transport ]] && boot=$(probe -t "$transport" shell getprop sys.boot_completed 2>/dev/null) &&
+        [[ ${boot%$'\r'} == 1 ]]; then break; fi
+    (( SECONDS < deadline )) || fail "等待 $avd 启动超时。"
+    sleep 2
+    find_avd
+done
+
+echo '构建 Android 调试应用…'
+"$gradle" -p "$here" :app:assembleDebug
+find_avd
+echo "在 $avd 上安装并启动审批端…"
+phone install -r "$here/app/build/outputs/apk/debug/app-debug.apk"
+phone shell am start -W -n "$app/.MainActivity"
+
+for port in tcp:39443 tcp:39444; do
+    forward=$(phone forward --list | awk -v port="$port" '$2 == port {print $1, $3}')
+    if [[ -z $forward ]]; then
+        phone forward --no-rebind "$port" "$port" || fail "无法绑定 $port，请检查是否已占用。"
+    elif [[ $forward != "$serial $port" ]]; then
+        fail "$port 已有其他转发，拒绝覆盖。"
+    fi
+done
+echo "已转发本机 39443、39444 到 ${avd}。首次使用请运行 ./android/lab pair 固定公开资料，再按提示手动登记 Mac。"

@@ -1,0 +1,7 @@
+.build/
+/GrapheneAnchor Lab.app/
+*.ipsw
+*.img
+*.ga02
+*.sparseimage
+*.bundle/
