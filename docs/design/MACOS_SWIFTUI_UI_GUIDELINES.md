@@ -1,231 +1,62 @@
-# macOS SwiftUI UI Design Workflow
+# GrapheneAnchor macOS SwiftUI 设计、实现与验收指南
 
-> Scope: user-facing macOS application screens and interactions implemented with SwiftUI.
->
-> This document defines a design and implementation workflow. It does not select GrapheneAnchor's cryptographic architecture, transport protocol, persistence model, or overall application architecture.
+适用于 Mac 上的安全机绑定、工作区管理、运行与冻结、文件保护库。每个界面都要让用户看清：**正在操作什么、手机批准了什么、哪些明文已经交付、下一步能做什么**。
 
-## 1. Design goals
+## 先说明保护边界
 
-GrapheneAnchor's macOS experience should feel like a carefully designed native Mac application, not an iPhone interface enlarged to fill a desktop window.
+- **S0 是[项目安全基准](../../README.md)**：指定安全机是唯一硬件信任根。每次新解密都依赖它在线、已解锁且相应授权有效。不得提供离线解锁、备用密码或绕过安全机的恢复入口。
+- **P0 是开发实验，不符合 S0**。同机模拟器不是独立硬件信任根，系统盘整卷授权不是逐文件授权。入口和高风险操作须提示「仅用可丢弃的测试数据」。下文是设计与验收要求，不是已通过的测试或安全审计结论。
 
-The interface should communicate the product's central distinction clearly:
+## 把身份、授权和结果分开显示
 
-- Synchronization means ciphertext has arrived.
-- Authorization means a specific operation has been approved.
-- Decryption means plaintext is being made available for a bounded operation.
-- These states are separate and must never be visually conflated.
+窗口显示安全机状态，审批面板显示本次请求，列表逐项显示传输和交付结果。**已接收密文 ≠ 已授权 ≠ 已解密 ≠ 已交付明文**。例如「密文已接收」旁可放「请求预览」，不能显示「已解锁」或直接生成明文缩略图。
 
-Design priorities:
+| 状态 | 界面与可用操作 |
+| --- | --- |
+| 未登记或身份不符 | 扫码或保存资料不等于登记。引导核对两端身份和本次核对码，在手机登记 Mac；身份不符就停止，不因地址变化替换安全机。 |
+| 已登记，未在线验证 | 首次进入和重新进入管理器都要验证原安全机和已登记的 Mac。验证前只显示绑定或验证入口，不列出、定位或管理工作区，不打开保护库。 |
+| 在线验证通过 | 可进入管理器，不代表获得数据授权。选中工作区不启动客机，选中文件不读取内容。 |
+| 等待手机批准 | 显示操作、卷或对象范围、本次核对码和取消入口，避免重复提交。手机点「允许」后仍须完成本次验证，不能提前显示成功。 |
+| 本次操作已授权 | 只标明已批准的范围，如「已授权预览此对象」。实际显示内容或确认文件写入后，才分别报告「已显示」或「已导出」。 |
+| 断连 / 安全机锁定 | 分别提示「连接原安全机」或「解锁安全机并返回审批页」。无法确认原因时提示「连接已中断」，不猜测锁屏。 |
+| 拒绝 / 过期 / 撤销 | 显示实际原因，终止对应请求或会话，不自动重试。过期须发起新请求；设备登记被撤销须重新登记。Mac「忘记安全机」不等于手机撤销登记。 |
+| 认证或完整性校验失败 | 停止操作，说明哪一步未完成，提示核对身份或数据；不提供「仍然打开」。 |
 
-1. Native macOS interaction patterns and platform conventions.
-2. High visual quality: deliberate hierarchy, typography, spacing, restrained materials, and precise alignment.
-3. Information density appropriate to desktop workflows without clutter.
-4. Keyboard-first operation for frequent actions, with discoverable menus and shortcuts.
-5. Clear and accessible locked, pending, denied, expired, disconnected, and error states.
-6. Honest security communication: no UI should imply that delivered ciphertext is readable or that already displayed plaintext can be remotely recalled.
+## 工作区：整卷授权与冻结恢复
 
-## 2. Skill responsibilities
+创建、打开和恢复分别请求手机批准。确认页标明操作、卷 ID 和「授权范围：整个系统盘」，说明授权期间 Mac 可能读取整盘明文。创建成功不代替首次打开审批；安装中断不把未完成的工作区列为可用。
 
-Use skills only after confirming they are installed and reading their current `SKILL.md` instructions. Repository links below identify candidate upstream projects; they do not guarantee the skill is installed, maintained, or compatible with the current agent.
+1. **冻结中**：用户点「立即冻结」或检测到运行授权失效时，立即阻止新的解密和关联文件交付，关闭相关面板、清空预览，隐藏并解绑客机画面与输入，断开虚拟网卡并请求暂停。不等待用户确认或动画结束。
+2. **已冻结**：仅在确认视图与输入已解绑、虚拟网卡已断开且虚拟机回读为已暂停后显示。遮罩、黑屏或已发出暂停请求都不算确认。冻结不等于加密或清空内存，也不能收回已经显示或导出的明文。
+3. **冻结未确认或失败**：缺少回执时保持操作受限，报告未确认的步骤。P0 的 500 毫秒是优化目标，超过 10 秒算故障，均不是授权宽限期。隔离失败或紧急强停须明确报错，提示可能丢失未保存内容。强停不是冻结成功。
+4. **恢复**：重连、解锁或唤醒都不自动继续。已确认冻结且磁盘状态正常时，先「重新验证原安全机」，再「请求手机授权并恢复」，核对新码并批准后才尝试继续。磁盘读写中断时禁用恢复，说明丢失风险，确认强制关机后重新申请授权冷启动。
 
-### Primary design skill: Wholiver / swiftui-design-skill
+## 文件保护库：按对象和操作审批
 
-Repository: https://github.com/wholiver/swiftui-design-skill
+保护库只保护显式导入的副本，不接管客机内的文件操作。整卷授权不覆盖保护库；对一个对象的批准不扩展到其他对象。导入、预览、明文导出分别审批。
 
-Use for:
-- exploring distinct visual directions before implementation;
-- establishing a coherent visual language and design tokens;
-- reviewing hierarchy, typography, spacing, composition, and originality;
-- avoiding generic, repetitive AI-generated layouts;
-- critiquing and polishing completed screens.
+- **导入**：选择文件并核对名称和大小，完成后提示「已保存加密副本，原件仍在原位置」。列表用对象 ID 标识，不暴露原名。
+- **预览**：P0 仅在应用内显示不超过 64 KiB 的 UTF-8 纯文本。关闭或失效即隐藏并清空，不写临时明文文件，不交给外部查看器。预览获批不能直接导出。
+- **明文导出**：先选 1–4 项及本机 APFS 目标，再在手机核对数量及每项的原名、对象 ID、版本和完整目标路径。提示「导出副本不再受保护」。拒绝或审批超时不写入；批准后按清单顺序交付，不跟随链接，不覆盖已有文件。
+- **部分交付**：失败或撤销即停止余项。例如第二项目标已存在时显示「已交付 1/3：第 1 项已写入，第 2 项未覆盖，第 3 项未开始」。正在提交的项标为「待核对」，不能承诺回滚。交付清单仅在内存中，退出前提示核对；异常退出后须检查目标目录，只为仍需导出的项重新申请批准。
 
-This is the primary UI-design specialist. Ask it to propose alternatives and explain trade-offs before settling on a direction. Do not treat its output as a substitute for Apple's platform guidance.
+## 原生 Mac 交互与 SwiftUI 实现
 
-### Product UX workflow: Impeccable
+- **窗口与层次**：侧栏选择工作区，详情展示范围、状态与主操作。定义默认和最小尺寸；窄窗可折叠侧栏，保留失效原因与恢复入口。长名称和路径可展开核对，不以截断文本确认导出或删除。
+- **命令与焦点**：常用操作放工具栏，在菜单中列出快捷键（如「新建工作区」⌘N）。右键和拖放须有键盘替代。用随窗面板处理审批，警告框只确认强制关机、永久删除等后果，取消后焦点回到触发处。
+- **可访问性**：使用系统字体、语义色和清晰的焦点指示。状态配文字，不只靠颜色或动画。VoiceOver 按顺序读出对象、操作、范围、失效原因和下一步；开启「减少动态效果」时仍能辨认状态变化。
+- **状态来源**：视图只呈现业务层确认的状态并提交用户意图。按钮、菜单、快捷键和其他窗口共用同一可用条件，执行时再次校验。在线验证失效时关闭管理、审批和保护库面板；丢弃旧会话回调，窗口恢复不得重放批准或明文。
 
-Use Impeccable when:
-- defining a new user journey or screen;
-- deciding information hierarchy and interaction clarity;
-- creating or refining a design system;
-- critiquing an existing interface;
-- polishing visual details after implementation.
+## 在 macOS 实际运行验收
 
-Impeccable should guide product UX and design quality. It must not make cryptographic, authorization, key-management, or platform-security decisions.
+用隔离的测试身份和可丢弃数据运行应用。按场景记录触发动作、预期、实际结果和未测项，修正后复测。以下各项须实际观察，不以构建、代码审查或静态预览代替。
 
-### SwiftUI implementation skill: AvdLee / SwiftUI-Agent-Skill
+| 操作 | 应观察到的结果 |
+| --- | --- |
+| 仅保存资料、登记后断网、在线验证后选择工作区，再拒绝打开 | 验证前无列表；验证后可选但不开机；拒绝后菜单和快捷键也不能绕过审批。 |
+| 在待批、启动、运行和恢复时分别断连、锁屏、让授权过期或撤销，再送达旧结果 | 旧结果不生效，不启动新的解密或交付。运行中的客机先显示「冻结中」，对照实际解绑、断网和暂停回执核验「已冻结」。 |
+| 在客机运行计数器后冻结、重连、唤醒；另测缺少暂停回执和磁盘读写中断 | 不自动恢复；正常路径重新验证并获批后计数器才继续。缺回执不报成功，磁盘中断不提供原地恢复。 |
+| 批准预览后拒绝导出；再批准三项导出，让第二项目标冲突 | 首次不生成文件；第二次核对目录与逐项报告：首项存在且内容一致，原目标未改，末项不存在。 |
+| 切换默认、最小、宽窗口及侧栏开合，检查空列表、加载、长路径和错误；切换明暗外观与减少动态效果 | 关键文字和操作不被遮挡。仅用键盘和 VoiceOver 完成请求、取消和重试，核对焦点顺序、状态播报与命令可用性。 |
 
-Repository: https://github.com/AvdLee/SwiftUI-Agent-Skill
-
-Use after the design direction and interaction model are understood:
-- implement views and reusable components;
-- choose appropriate SwiftUI state and data-flow patterns consistent with the existing codebase;
-- implement navigation, sheets, lists, toolbars, commands, animations, and accessibility;
-- review SwiftUI performance and lifecycle behavior.
-
-It is an implementation specialist, not the source of truth for visual direction or security properties.
-
-### Apple-platform guidance: ameyalambat / swiftui-skills
-
-Repository: https://github.com/ameyalambat/swiftui-skills
-
-Use as a supplemental reference for Apple-platform patterns and APIs, such as SwiftUI, Swift concurrency, SwiftData, App Intents, WidgetKit, StoreKit, and Liquid Glass where relevant.
-
-Verify the actual skill contents and source provenance before relying on any generated guidance. For macOS behavior, prefer current Apple Developer Documentation and the Human Interface Guidelines for macOS.
-
-### Process orchestration: Superpowers
-
-Use Superpowers to structure the work:
-- `brainstorming`: clarify the screen's purpose, user journey, states, constraints, and design alternatives;
-- `writing-plans`: create an implementation plan after the design is accepted;
-- `test-driven-development`: implement behavior with appropriate tests;
-- `systematic-debugging`: investigate unexpected UI or state behavior;
-- `requesting-code-review` and `verification-before-completion`: review and verify before declaring completion.
-
-Use the actual installed skill entrypoints. Do not assume slash-command syntax from another coding agent.
-
-## 3. Skill routing: when to use what
-
-| Task | Workflow | Specialist |
-| --- | --- | --- |
-| New macOS screen or flow | Superpowers brainstorming | Impeccable + Wholiver |
-| Explore visual directions | Design exploration | Wholiver |
-| Define product UX and hierarchy | Brainstorming / UX review | Impeccable |
-| Implement SwiftUI views | Approved plan + TDD | AvdLee |
-| Use macOS-specific controls and APIs | Plan + documentation lookup | Apple HIG / Apple Developer Documentation + Apple skills |
-| Add keyboard shortcuts and commands | Interaction design + verification | AvdLee + Apple documentation |
-| Refine typography, spacing, materials | Critique and polish | Wholiver + Impeccable |
-| Fix layout or state bugs | Systematic debugging | AvdLee |
-| Validate responsive window layouts | Verification | Runtime screenshots + UI tests |
-| Review security-related screen states | Security review | Project security requirements; never delegate security truth to a design skill |
-
-Do not load every skill for every task. Load the smallest set that covers the work.
-
-## 4. Required design workflow
-
-### Phase A — Understand the task
-
-Before drawing or coding, answer:
-
-- Who is using this screen, and what are they trying to accomplish?
-- What is the primary action?
-- What information must be visible at a glance?
-- What are the empty, loading, success, failure, locked, pending, denied, expired, and disconnected states?
-- Which actions are reversible, destructive, or security-sensitive?
-- What should happen with keyboard-only use?
-- Does this belong in the main window, a sheet, a separate window, a settings scene, or a menu-bar extra?
-
-Use Superpowers brainstorming. Read the product README and relevant security requirements. Do not infer unspecified security behavior from the desired visual design.
-
-### Phase B — Establish the visual direction
-
-Use Wholiver and Impeccable to:
-1. Propose two or three meaningfully different design directions when the direction is not already established.
-2. Explain hierarchy, density, typography, color, materials, and interaction rationale.
-3. Select a direction based on the product's purpose and macOS conventions.
-4. Define reusable tokens and component rules before building many screens.
-5. Record accepted choices in the project's design documentation.
-
-Avoid choosing a style merely because it is fashionable. Materials, blur, gradients, shadows, and animation must support hierarchy and task focus.
-
-### Phase C — Design for macOS, not iOS
-
-Consider the following platform-specific patterns:
-
-- **Window structure:** define a sensible default size, minimum size, resizing behavior, and behavior at narrow and wide aspect ratios.
-- **Sidebar and navigation:** use a sidebar when it helps users move between durable content areas; provide a useful content layout when the sidebar is collapsed.
-- **Toolbar:** place frequent contextual actions in the toolbar; avoid turning it into a row of unrelated buttons.
-- **Menus and commands:** expose standard actions through menu commands and meaningful keyboard shortcuts. Do not make essential actions mouse-only.
-- **Sheets and dialogs:** use sheets for focused, contextual tasks; reserve alerts for concise decisions or errors. Avoid stacking modal layers.
-- **Settings:** organize preferences into understandable groups and use native settings conventions.
-- **Tables, lists, and detail views:** use desktop-appropriate information density, selection behavior, sorting, context menus, and detail panes when they improve the task.
-- **Drag and drop:** support it only where it has a clear user benefit and provide a non-drag alternative.
-- **Multi-window behavior:** decide whether a task needs a separate window and define restoration and ownership behavior.
-- **Menu-bar extra:** use only if a persistent lightweight status or quick action is genuinely useful; do not duplicate the entire main app there.
-- **Pointer and keyboard:** support hover, focus, selection, context menus, keyboard navigation, and clear focus indicators.
-- **Accessibility:** support VoiceOver, keyboard access, sufficient contrast, scalable text where appropriate, and reduced motion.
-
-Do not simply stretch an iPhone screen to desktop width. Use the additional space to improve navigation, comparison, preview, and task efficiency.
-
-### Phase D — Define security-state presentation
-
-For GrapheneAnchor, every relevant screen must distinguish at least these concepts:
-
-| State | Meaning | UI communication |
-| --- | --- | --- |
-| Not paired | No trusted relationship has been established | Explain setup; do not imply trust |
-| Disconnected | Trusted device cannot currently be reached | Show that new decryption is unavailable |
-| Locked | Trusted device is reachable but not unlocked | Clearly distinguish from disconnected |
-| Awaiting approval | A specific request is pending | Identify the requested object and operation |
-| Denied | The trusted device rejected the request | Explain denial without suggesting a bypass |
-| Expired / revoked | Previously granted authorization is no longer valid | Require a fresh valid authorization |
-| Ciphertext received | Data transfer completed, but no decryption was granted | Show receipt/sync separately from readability |
-| Authorized operation | A bounded operation was explicitly approved | Show the scope and current status accurately |
-| Error / integrity failure | Request or data could not be safely processed | Fail closed; do not offer an insecure fallback |
-
-Never use a green “synced” or “success” state in a way that implies plaintext is available. Do not promise that content already displayed, copied, exported, or captured can be remotely revoked.
-
-### Phase E — Implement
-
-After design approval:
-1. Use Superpowers writing-plans to split implementation into small tasks.
-2. Use AvdLee's SwiftUI skill for SwiftUI implementation guidance.
-3. Use Apple Developer Documentation for exact API behavior and current platform requirements.
-4. Reuse the project's established architecture and dependencies; do not introduce new architectural patterns solely because a skill suggests them.
-5. Keep view composition, state ownership, and side effects explicit.
-6. Add tests for meaningful state transitions and interaction behavior.
-7. Keep security decisions in the security/domain layer; views render state and dispatch user intent rather than inventing authorization rules.
-
-### Phase F — Visual and functional verification
-
-Run the app and inspect actual macOS runtime output. Do not accept code inspection alone as visual verification.
-
-At minimum, review:
-- default, minimum, and wide window sizes;
-- sidebar visible and collapsed states where applicable;
-- light and dark appearance;
-- empty, populated, loading, error, locked, disconnected, pending, denied, and expired states;
-- keyboard navigation and shortcuts;
-- VoiceOver labels and focus order;
-- reduced-motion behavior;
-- truncation, long filenames, localization expansion, and narrow content areas.
-
-Capture screenshots for representative states. Use screenshot comparison as evidence, not as the only quality measure. Re-run after each significant visual correction.
-
-Finish with Impeccable critique/polish and Superpowers verification-before-completion. Report only checks actually performed.
-
-## 5. Design system requirements
-
-Create a small, consistent design system before scaling to multiple pages:
-
-- semantic color tokens for background, surface, elevated surface, primary text, secondary text, separator, accent, warning, and destructive states;
-- typography roles for window title, section heading, body, secondary text, metadata, and monospaced technical values;
-- spacing scale and alignment rules;
-- corner-radius and control-height rules appropriate to macOS;
-- material, border, and shadow usage rules;
-- reusable components for status indicators, authorization requests, device identity, transfer progress, empty states, and errors.
-
-Prefer semantic tokens over scattered hard-coded values. Do not force iOS tab-bar or navigation patterns into macOS when native Mac conventions are more appropriate.
-
-## 6. Definition of done
-
-A macOS UI task is complete only when:
-
-- the user journey and states are documented;
-- the design direction is accepted;
-- the implementation follows macOS interaction conventions;
-- security states are accurate and unambiguous;
-- representative window sizes and appearance modes have been run and inspected;
-- relevant interaction/accessibility tests pass;
-- screenshots or other visual evidence are available for review;
-- known limitations are stated;
-- no security property is claimed solely because the UI looks correct.
-
-## 7. Upstream skill references
-
-- Wholiver SwiftUI Design Skill: https://github.com/wholiver/swiftui-design-skill
-- AvdLee SwiftUI Agent Skill: https://github.com/AvdLee/SwiftUI-Agent-Skill
-- Apple-oriented SwiftUI Skills: https://github.com/ameyalambat/swiftui-skills
-- Impeccable: https://github.com/pbakaus/impeccable
-- Superpowers: https://github.com/obra/superpowers
-- Apple Human Interface Guidelines: https://developer.apple.com/design/human-interface-guidelines/
-- Apple SwiftUI documentation: https://developer.apple.com/documentation/swiftui
+验收记录注明构建、系统、真机或模拟器及限制。截图仅用测试数据或脱敏画面，不含配对码、身份资料、真实路径或明文。辅助工具和 Skill 均可替换或不用；未运行、未覆盖或无法确认的项目如实标注，不得写成通过，也不得据界面表现宣称符合 S0。
