@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+cd "$(dirname "$0")/app/src"
+studio="${ANDROID_STUDIO_HOME:-/Applications/Android Studio.app/Contents}"
+if [[ -z ${JAVA_HOME:-} && -x "$studio/jbr/Contents/Home/bin/java" ]]; then
+    export JAVA_HOME="$studio/jbr/Contents/Home"
+fi
+compiler="${KOTLINC:-$(command -v kotlinc || true)}"
+compiler="${compiler:-${KOTLIN_HOME:-$studio/plugins/Kotlin/kotlinc}/bin/kotlinc}"
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+android="$sdk/platforms/android-36/android.jar"
+[[ -x "$compiler" ]] || { echo '找不到本地 kotlinc，请设置 KOTLINC。' >&2; exit 1; }
+[[ -r "$android" ]] || { echo '找不到 SDK 36 的 android.jar，请检查 ANDROID_HOME。' >&2; exit 1; }
+
+out=$(mktemp -d)
+trap 'rm -r "$out"' EXIT
+"$compiler" -classpath "$android" \
+    main/java/local/grapheneanchor/phone/{ClientRegistry,DeviceAliases,PhoneIdentity,PhoneProtocol,VaultRequest,BackgroundDuration}.kt \
+    test/java/local/grapheneanchor/phone/ClientRegistryChecks.kt \
+    -include-runtime -d "$out/check.jar"
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -jar "$out/check.jar"

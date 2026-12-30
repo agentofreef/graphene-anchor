@@ -137,7 +137,7 @@ internal class PairingWindow private constructor(
     }
 
     fun permits(permission: Permission, known: Boolean): Boolean = live() && when (mode) {
-        Mode.MANUAL -> if (known) permission == Permission.PRESENCE else permission == Permission.PAIR
+        Mode.MANUAL -> permission == Permission.PAIR || (known && permission == Permission.PRESENCE)
         Mode.QR, Mode.CODE -> permission == Permission.PAIR
     }
 

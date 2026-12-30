@@ -87,9 +87,19 @@ internal class ClientRegistry(directory: File) {
 
     fun revocationFailed() = revocations.containsValue(Revocation.FAILED)
 
+    private fun permits(clients: Map<String, ByteArray>, key: ByteArray, enrolling: Boolean): Boolean =
+        revocations.isEmpty() && ((enrolling && clients.isEmpty()) ||
+            clients.values.singleOrNull()?.contentEquals(key) == true)
+
     fun contains(key: ByteArray): Boolean = try {
-        val device = label(key)
-        key.size == KEY_SIZE && !blocked(device) && read()[device]?.contentEquals(key) == true
+        permits(read(), key, enrolling = false)
+    } catch (_: Exception) {
+        false
+    }
+
+    fun canEnroll(key: ByteArray): Boolean = try {
+        publicKey(key)
+        permits(read(), key, enrolling = true)
     } catch (_: Exception) {
         false
     }
@@ -116,7 +126,7 @@ internal class ClientRegistry(directory: File) {
         }
         checkVersion()
         return operation(aliases) {
-            check(contains(client))
+            check(read()[label]?.contentEquals(client) == true)
             checkVersion()
         }
     }
@@ -145,30 +155,34 @@ internal class ClientRegistry(directory: File) {
     }
 
     fun enroll(key: ByteArray, checkLive: () -> Unit) {
+        check(revocations.isEmpty())
         val candidate = key.copyOf()
         publicKey(candidate)
-        val device = label(candidate)
         withRegistryLock {
             val clients = read()
-            check(!blocked(device))
-            val previous = clients.put(device, candidate)
-            require(previous == null || previous.contentEquals(candidate))
-            check(clients.size <= MAX_CLIENTS)
-            if (previous == null) deleteAlias(DeviceAliases(file.parent, candidate).path)
-            writeClients(clients, checkLive)
+            check(permits(clients, candidate, enrolling = true))
+            if (clients.isEmpty()) deleteAlias(DeviceAliases(file.parent, candidate).path)
+            writeClients(mapOf(label(candidate) to candidate)) {
+                checkLive()
+                check(revocations.isEmpty())
+            }
         }
     }
 
     fun revoke(label: String, invalidate: () -> Unit, finished: (Boolean) -> Unit) {
-        val previous = revocations.put(label, Revocation.PENDING)
-        if (previous == Revocation.PENDING) return
+        val retry = synchronized(revocations) {
+            val previous = revocations[label]
+            if (revocations.isNotEmpty() && previous != Revocation.FAILED) return@synchronized null
+            revocations[label] = Revocation.PENDING
+            previous == Revocation.FAILED
+        } ?: return finished(false)
         invalidate()
         thread(name = "phone-revoke") {
             val removed = runCatching {
                 withRegistryLock {
                     val clients = read()
                     val client = clients.remove(label)
-                    require(client != null || previous == Revocation.FAILED)
+                    require(client != null || retry)
                     val pending = file to label
                     if (client != null) {
                         val path = DeviceAliases(file.parent, client).path
@@ -180,7 +194,9 @@ internal class ClientRegistry(directory: File) {
                     pendingPurges.remove(pending)
                 }
             }.isSuccess
-            if (removed) revocations.remove(label) else revocations[label] = Revocation.FAILED
+            synchronized(revocations) {
+                if (removed) revocations.remove(label) else revocations[label] = Revocation.FAILED
+            }
             finished(removed)
         }
     }

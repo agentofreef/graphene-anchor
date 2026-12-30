@@ -14,16 +14,18 @@ protocol BlockStorage: AnyObject {
 }
 
 final class BlockBridge {
+    enum Connection { case any, ready, disconnected }
+
     let attachment: VZNetworkBlockDeviceStorageDeviceAttachment
     private let listener: BlockListener
 
-    init(storage: BlockStorage, failure: @escaping (String) -> Void) throws {
-        let directory = "/private/tmp/ga-\(UUID().uuidString)"
+    init(storage: BlockStorage, platform: VolatilePlatform, failure: @escaping (String) -> Void) throws {
+        let path = try platform.socketPath()
         var random = try PhoneMemory.buffer(count: 32)
         defer { random.wipeBlock() }
         random.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
         let name = random.map { String(format: "%02x", $0) }.joined()
-        guard let url = URL(string: "nbd+unix:///\(name)?socket=\(directory)/disk") else {
+        guard let url = URL(string: "nbd+unix:///\(name)?socket=\(path)") else {
             throw URLError(.badURL)
         }
         do {
@@ -34,11 +36,11 @@ final class BlockBridge {
         }
         var token = try PhoneMemory.buffer(count: name.utf8.count)
         token.withUnsafeMutableBytes { $0.copyBytes(from: name.utf8) }
-        listener = try BlockListener(directory: directory, export: token, storage: storage, failure: failure)
+        listener = try BlockListener(path: path, platform: platform, export: token, storage: storage, failure: failure)
     }
 
-    func whenIdle(_ operation: () throws -> Void) throws -> Bool {
-        try listener.whenIdle(operation)
+    func whenIdle(requiring connection: Connection = .any, _ operation: () throws -> Void) throws -> Bool {
+        try listener.whenIdle(requiring: connection, operation)
     }
 
     func stop() { listener.stop() }
@@ -100,18 +102,16 @@ private final class BlockListener {
     private let workerKey = DispatchSpecificKey<Bool>()
     private let finished = DispatchGroup()
     private var active: BlockSession?
+    private var negotiated = false
     private var failed = false
 
-    init(directory: String, export: Data, storage: BlockStorage, failure: @escaping (String) -> Void) throws {
-        let path = directory + "/disk"
-        let descriptor = try Self.listen(directory: directory, path: path)
+    init(path: String, platform: VolatilePlatform, export: Data, storage: BlockStorage, failure: @escaping (String) -> Void) throws {
+        let descriptor = try Self.listen(platform: platform, path: path)
         worker.setSpecific(key: workerKey, value: true)
         source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: worker)
         finished.enter()
         source.setCancelHandler { [finished] in
             close(descriptor)
-            unlink(path)
-            rmdir(directory)
             finished.leave()
         }
         source.setEventHandler { [weak self] in
@@ -120,35 +120,38 @@ private final class BlockListener {
         source.activate()
     }
 
-    private static func listen(directory: String, path: String) throws -> Int32 {
+    private static func listen(platform: VolatilePlatform, path: String) throws -> Int32 {
         var address = sockaddr_un()
         guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw POSIXError(.ENAMETOOLONG) }
         address.sun_family = sa_family_t(AF_UNIX)
         address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
-        guard mkdir(directory, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                descriptor >= 0 && fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 &&
+                fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 &&
                     fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 &&
                     bind(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
             }
         }
-        guard bound, chmod(path, 0o600) == 0, Darwin.listen(descriptor, 4) == 0 else {
-            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            if descriptor >= 0 { close(descriptor) }
-            if bound { unlink(path) }
-            rmdir(directory)
+        do {
+            guard bound else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try platform.secureSocket()
+            guard Darwin.listen(descriptor, 4) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } catch {
+            close(descriptor)
             throw error
         }
         return descriptor
     }
 
-    func whenIdle(_ operation: () throws -> Void) throws -> Bool {
+    func whenIdle(requiring connection: BlockBridge.Connection, _ operation: () throws -> Void) throws -> Bool {
         guard lock.try() else { return false }
         defer { lock.unlock() }
         guard !source.isCancelled else { throw LabError("系统盘连接已停止，无法恢复。") }
+        if connection == .ready && !negotiated { return false }
+        if connection == .disconnected && active != nil { return false }
         if let active { return try active.whenIdle(operation) }
         try operation()
         return true
@@ -180,7 +183,10 @@ private final class BlockListener {
             return
         }
         defer {
-            lock.withLock { active = nil }
+            lock.withLock {
+                negotiated = false
+                active = nil
+            }
             close(client)
         }
         func failStorage() { fail("系统盘读写失败，已停止访问。", notify: failure) }
@@ -188,6 +194,7 @@ private final class BlockListener {
             let session = try BlockSession(client: client)
             lock.withLock { active = session }
             guard !source.isCancelled, try session.negotiate(export: export) else { return }
+            lock.withLock { negotiated = true }
             while !source.isCancelled {
                 guard try autoreleasepool(invoking: {
                     try session.request(storage: failed ? nil : storage, onFailure: failStorage)

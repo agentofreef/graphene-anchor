@@ -58,7 +58,7 @@ internal class PhoneProtocol(
         require(MessageDigest.isEqual(clientKey.sha256(), clientHash))
         header = prefix + proofHash + workspaceId + sessionId + binding + clientHash
         registry.verify(clientKey, header, input.signatureBytes())
-        require(permission == Permission.PAIR || registry.contains(clientKey))
+        require(if (permission == Permission.PAIR) registry.canEnroll(clientKey) else registry.contains(clientKey))
         val length = input.readUnsignedShort()
         require(if (permission.isFile) length in 1..16_384 else length == 0)
         manifest = ByteArray(length).also(input::readFully)

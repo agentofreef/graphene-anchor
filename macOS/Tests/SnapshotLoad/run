@@ -1,0 +1,62 @@
+#!/bin/bash -p
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+stage=
+phase=setup
+
+finish() {
+    status=$?
+    if [[ -n "$stage" ]] && ! rm -rf "$stage"; then
+        phase=cleanup
+        status=1
+    fi
+    if (( status == 0 )); then
+        echo 'Linux 4 vCPU / 8 GiB / 7.5 GiB payload: PASS'
+    else
+        echo "Linux snapshot load: FAIL ($phase)"
+    fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+if (( $# != 0 )); then
+    phase=arguments
+    exit 2
+fi
+[[ $(uname -sm) == 'Darwin arm64' ]] || exit 1
+here=$(cd "$(dirname "$0")" && pwd -P)
+mac=$(cd "$here/../.." && pwd -P)
+kernel=/Applications/Docker.app/Contents/Resources/linuxkit/kernel
+[[ -f "$kernel" && ! -L "$kernel" && ! -L "$mac/.build" ]] || exit 1
+stage=$(mktemp -d /private/tmp/AnchorSnapshotLoad.XXXXXXXX)
+cd "$stage"
+isolated() {
+    env -i PATH="$PATH" HOME="$stage" TMPDIR="$stage/" LC_ALL=C \
+        ZIG_LOCAL_CACHE_DIR="$stage/local" ZIG_GLOBAL_CACHE_DIR="$stage/global" \
+        CLANG_MODULE_CACHE_PATH="$stage/modules" "$@"
+}
+
+phase=entitlements
+grants="$mac/.build/InstallationTool.entitlements"
+[[ -f "$grants" && ! -L "$grants" ]] || exit 1
+cp "$grants" grants.plist
+digest=$(isolated shasum -a 256 grants.plist | cut -d ' ' -f 1)
+[[ $digest == 5d95521eb14d3cce9af386b484a3c01d767df8681e56d277d999a8f2fa1aa85b ]] || exit 1
+
+phase=guest
+mkdir root
+isolated timeout -k 5 180 zig cc -target aarch64-linux-musl -static -O3 "$here/guest.c" -o root/init
+chmod 755 root/init
+isolated timeout -k 5 30 hdiutil makehybrid -quiet -iso -o workload.iso root
+
+phase=host
+sources=("$mac"/{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,SessionSnapshot}.swift)
+isolated timeout -k 5 180 xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 \
+    -parse-as-library -D LAB_INSTALLER -module-cache-path "$stage/modules" \
+    "${sources[@]}" "$here/Bench.swift" -o bench
+phase=sign
+isolated timeout -k 5 30 codesign -f -s - --timestamp=none --entitlements grants.plist bench
+phase=experiment
+isolated timeout -f -k 5 180 ./bench

@@ -19,6 +19,8 @@ final class RuntimeGuard {
     private static let lost: Int32 = 70
     private static let release: UInt64 = 0
     private static let ready: UInt64 = 1
+    private static let isolatedStop: UInt64 = 2
+    private static let stopLimit = 10 * second
     private static let descriptor: Int32 = 3
 
     private static var now: UInt64 { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }
@@ -33,6 +35,7 @@ final class RuntimeGuard {
     private var sample: UInt64
     private var pending = false
     private var invalid = false
+    private var stopping = false
     private var finished = false
 
     convenience init(phone: RuntimeAuthorization) throws {
@@ -93,6 +96,21 @@ final class RuntimeGuard {
         monitor.sync { invalid = true }
     }
 
+    func protectIsolatedStop() {
+        dispatchPrecondition(condition: .onQueue(gate))
+        monitor.sync {
+            guard !finished, !stopping else { return }
+            invalid = true
+            stopping = true
+            timer.cancel()
+            let deadline = Self.now + Self.second
+            guard Self.send(Self.isolatedStop, to: child.socket),
+                  Self.receive(child.socket, until: deadline) == Self.isolatedStop else {
+                Self.unconfirmedStop()
+            }
+        }
+    }
+
     func finish() {
         dispatchPrecondition(condition: .onQueue(gate))
         monitor.sync {
@@ -125,7 +143,7 @@ final class RuntimeGuard {
     }
 
     private func tick() {
-        guard !finished else { return }
+        guard !finished, !stopping else { return }
         if Self.now >= renewed + Self.detection { expire() }
         exchange(invalid ? renewed : sample)
         if Self.now >= renewed + Self.detection { expire() }
@@ -185,11 +203,17 @@ final class RuntimeGuard {
         let owner = getppid()
         guard owner > 1, send(ready, to: descriptor),
               var last = receive(descriptor, until: now + 2 * second),
-              last > ready, last <= now, now < last + second, send(last, to: descriptor) else { _exit(65) }
+              last > isolatedStop, last <= now, now < last + second, send(last, to: descriptor) else { _exit(65) }
         while getppid() == owner, let pulse = receive(descriptor, until: last + cutoff) {
             let time = now
             guard time >= last, time < last + cutoff else { break }
             if pulse == release { _exit(0) }
+            if pulse == isolatedStop {
+                let deadline = time + stopLimit
+                if send(isolatedStop, to: descriptor),
+                   receive(descriptor, until: deadline) == release { _exit(0) }
+                break
+            }
             guard pulse >= last, pulse <= time else { break }
             if time < last + detection { last = pulse }
             if !send(last, to: descriptor) { break }
@@ -297,6 +321,7 @@ final class RuntimeGuard {
 private extension RuntimeGuard {
     enum Fault: UInt64, CaseIterable {
         case returned, authorizationExpired, gateBlocked, mainBlocked, pauseMissing, lateHeartbeat, helperExited, ownerBlocked
+        case isolatedReturned, isolatedBlocked
 
         var label: String {
             switch self {
@@ -308,6 +333,8 @@ private extension RuntimeGuard {
             case .lateHeartbeat: return "迟到心跳不可续租"
             case .helperExited: return "守护意外退出"
             case .ownerBlocked: return "持有端停止响应"
+            case .isolatedReturned: return "已隔离的原生调用迟于 5 秒结束，不能续权"
+            case .isolatedBlocked: return "已隔离的原生调用挂起，独立守护限时结束持有进程"
             }
         }
     }
@@ -322,7 +349,7 @@ private extension RuntimeGuard {
                 fault != .authorizationExpired || now < deadline
             }, revoke: { revoked.signal() }),
                   guardrail.isActive, send(now, to: descriptor) else { _exit(66) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [guardrail] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 13) { [guardrail] in
                 withExtendedLifetime(guardrail) { _exit(67) }
             }
             switch fault {
@@ -338,6 +365,15 @@ private extension RuntimeGuard {
             case .gateBlocked: sleep(8)
             case .mainBlocked: DispatchQueue.main.async { sleep(8) }
             case .pauseMissing: guardrail.invalidate()
+            case .isolatedReturned, .isolatedBlocked:
+                guardrail.protectIsolatedStop()
+                guard !guardrail.isActive else { _exit(68) }
+                if fault == .isolatedBlocked { sleep(12); _exit(68) }
+                queue.asyncAfter(deadline: .now() + 6) {
+                    guard !guardrail.isActive else { _exit(68) }
+                    guardrail.finish()
+                    _exit(0)
+                }
             case .lateHeartbeat:
                 guardrail.monitor.async {
                     usleep(2_400_000)
@@ -386,12 +422,15 @@ private extension RuntimeGuard {
             return (false, "未收到就绪确认")
         }
         defer { close(worker.socket) }
-        guard let status = worker.status(until: start + 7 * second) else { return (false, "样本超时") }
+        let limit: UInt64 = fault == .isolatedBlocked ? 12 : 7
+        guard let status = worker.status(until: start + limit * second) else { return (false, "样本超时") }
         let elapsed = now - start
         let passed: Bool
         switch fault {
         case .returned, .authorizationExpired: passed = status == 0 && elapsed > detection
         case .helperExited: passed = status == lost << 8 && elapsed < detection
+        case .isolatedReturned: passed = status == 0 && elapsed > cutoff
+        case .isolatedBlocked: passed = status == SIGKILL && elapsed >= 10 * second && elapsed < 12 * second
         default: passed = status == SIGKILL && elapsed >= cutoff - second && elapsed < 7 * second
         }
         return (passed, "\(elapsed / 1_000_000) ms · waitpid=\(status)")

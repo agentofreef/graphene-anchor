@@ -22,7 +22,7 @@ final class PhoneDisk {
                 storage.beginRuntime()
             }
             try link.check()
-            bridge = try BlockBridge(storage: storage) { [weak storage] message in
+            bridge = try BlockBridge(storage: storage, platform: platform) { [weak storage] message in
                 storage?.invalidate()
                 fputs("\(message)\n", stderr)
             }
@@ -33,15 +33,31 @@ final class PhoneDisk {
     }
 
     var resumeIssue: PhoneStorage.ResumeIssue? {
+        issue(requiring: .disconnected)
+    }
+
+    func issue(requiring connection: BlockBridge.Connection) -> PhoneStorage.ResumeIssue? {
         do {
             var issue: PhoneStorage.ResumeIssue?
-            guard try bridge.whenIdle({ issue = storage.resumeIssue }) else { return .busy }
+            guard try bridge.whenIdle(requiring: connection, { issue = storage.resumeIssue }) else { return .busy }
             return issue
         } catch { return .coldBootRequired }
     }
 
+    func checkpoint() throws {
+        guard try bridge.whenIdle(requiring: .ready, { try storage.checkpoint() }) else { throw PhoneError.order }
+    }
+
+    enum RestoreStep { case beforeLoad, attached, resume }
+
+    func verifyRestore(_ step: RestoreStep) throws -> Bool {
+        try bridge.whenIdle(requiring: step == .beforeLoad ? .disconnected : .ready) {
+            try storage.requireRestorable(completing: step == .resume)
+        }
+    }
+
     func resume(with link: PhoneBlockLink) throws {
-        guard try bridge.whenIdle({ try storage.resume(with: link) }) else {
+        guard try bridge.whenIdle(requiring: .disconnected, { try storage.resume(with: link) }) else {
             throw LabError("磁盘正忙，本次恢复已取消。")
         }
     }

@@ -693,6 +693,7 @@ internal class ApprovalServer(
                 screen = Screen("等待首次验证", request, 0)
                 send {
                     if (protocol.permission == Permission.PAIR) {
+                        check(registry.canEnroll(protocol.clientKey))
                         whileLive {
                             check(acceptsPairing())
                         }

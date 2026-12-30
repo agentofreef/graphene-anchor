@@ -17,8 +17,22 @@ elif [[ $mode == quick ]]; then
     set -- quick
 fi
 
-build="$here/.build"
 umask 077
+flags=(-swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library)
+if [[ $mode == snapshot-check ]]; then
+    if (( $# != 1 )); then
+        echo '用法：macOS/lab snapshot-check' >&2
+        exit 1
+    fi
+    stage=$(mktemp -d /private/tmp/AnchorSnapshotCheck.XXXXXXXX)
+    trap 'rm -f "$stage/snapshot-check"; rmdir "$stage"' EXIT
+    sources=("$here"/{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,SessionSnapshot,SnapshotDiagnostics}.swift)
+    xcrun swiftc "${flags[@]}" -D LAB_INSTALLER -D LAB_SNAPSHOT_CHECK "${sources[@]}" -o "$stage/snapshot-check"
+    "$stage/snapshot-check"
+    exit 0
+fi
+
+build="$here/.build"
 if [[ -L "$build" ]]; then
     echo "拒绝使用符号链接作为构建目录：$build" >&2
     exit 1
@@ -39,7 +53,6 @@ if [[ "$digest" != 5d95521eb14d3cce9af386b484a3c01d767df8681e56d277d999a8f2fa1aa
     exit 1
 fi
 
-flags=(-swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library)
 if [[ $mode == install ]]; then
     name=InstallLab
     sources=("$here"/{Machine,EncryptedDisk,Installer,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift)

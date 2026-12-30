@@ -9,7 +9,8 @@ struct InstallationDraft {
 
     init(settings: MachineSettings, image: URL, phoneFingerprint: Data) {
         self.settings = MachineSettings(name: settings.name, sharedNetwork: settings.sharedNetwork,
-                                        timeZoneID: settings.timeZoneID, clock: settings.clock, networkTime: settings.networkTime)
+                                        timeZoneID: settings.timeZoneID, clock: settings.clock, networkTime: settings.networkTime,
+                                        freezePolicy: settings.freezePolicy)
         self.image = image
         self.phoneFingerprint = phoneFingerprint
     }
@@ -41,14 +42,52 @@ struct VerificationCode: View {
     }
 }
 
-struct PhoneDiskInfo: View {
-    let volumeID: Data?
+extension FreezePolicy {
+    var title: String {
+        switch self {
+        case .stop: return "立即停机，丢弃未保存的进度"
+        case .snapshot: return "尝试保存加密快照后停机"
+        }
+    }
+}
+
+struct FreezePolicyNotice: View {
+    let policy: FreezePolicy
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("系统盘仅由 Android 手机按块解密（实验）", systemImage: "lock.fill")
-            Text("创建、启动和恢复时，需在手机上批准访问整个系统盘。运行期间手机须保持在线。无法用密码恢复数据。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            switch policy {
+            case .stop:
+                Text("隔离后强制停机，相当于断电。未保存的进度会丢失，系统盘保留，但正在写入的数据可能损坏。下次须由原安全机批准后冷启动。")
+            case .snapshot:
+                Text("先隔离，再尝试保存。磁盘异常、Mac 休眠、保存失败或超时将丢弃进度并强制停机。")
+                Text("快照仅限本次会话，退出即丢弃。恢复须原安全机重新批准。启动前需额外预留约 10 GiB 内存。")
+                Text("快照由本机密钥加密，暂存在专用内存盘，不能防范已被控制的 Mac。")
+                    .foregroundStyle(.secondary)
+            }
+            Text("P0 仅限可丢弃的测试数据。关机不能证明内存已擦除。")
+                .foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct PhoneDiskInfo: View {
+    let volumeID: Data?
+    var restoringSnapshot = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if restoringSnapshot {
+                Label("已保存加密快照，退出应用即丢弃", systemImage: "lock.fill")
+                Text("恢复前须由原安全机重新批准读写整个系统盘，并验证原卷已接通。")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Label("系统盘仅由 Android 手机按块解密（实验）", systemImage: "lock.fill")
+                Text("创建、启动和恢复时，需在手机上批准访问整个系统盘。运行期间手机须保持在线。无法用密码恢复数据。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let volumeID {
                 Text("卷 ID 前 16 位（供审批时核对）").font(.callout)
                 Text(volumeID.prefix(8).map { String(format: "%02X", $0) }.joined())
@@ -191,6 +230,19 @@ struct MachineEditor: View {
                             }
                             Text("4 核 · 8 GiB 内存 · 64 GiB 系统盘。安装完成后再设置客机登录密码。")
                         }
+                    }
+                    Section {
+                        Picker("冻结时", selection: Binding(
+                            get: { draft.effectiveFreezePolicy },
+                            set: { draft.freezePolicy = $0 }
+                        )) {
+                            ForEach(FreezePolicy.allCases, id: \.self) { policy in
+                                Text(policy.title)
+                            }
+                        }
+                        .pickerStyle(.radioGroup)
+                    } footer: {
+                        FreezePolicyNotice(policy: draft.effectiveFreezePolicy)
                     }
                     Section {
                         Picker("网络", selection: $draft.sharedNetwork) {

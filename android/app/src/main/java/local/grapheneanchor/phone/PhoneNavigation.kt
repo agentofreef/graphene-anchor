@@ -108,7 +108,7 @@ internal class PhoneNavigation(private val context: Context, private val navigat
     fun availability(bound: Boolean, busy: Boolean) {
         buttons.getValue(PhonePage.DEVICES).visibility = if (bound) View.VISIBLE else View.GONE
         buttons.getValue(PhonePage.BIND).apply {
-            text = if (bound) "绑定其他 Mac" else "绑定 Mac"
+            text = if (bound) context.getString(R.string.reenroll) else PhonePage.BIND.title
             visibility = if (busy) View.GONE else View.VISIBLE
         }
     }

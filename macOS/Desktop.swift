@@ -48,7 +48,7 @@ private struct Panel: View {
                     if case .running = desktop.state {
                         Button("保护库", action: desktop.openVault)
                     }
-                    Button(desktop.approvalCode == nil ? "立即冻结" : "取消请求") { desktop.disconnect(silent: false) }
+                    Button(desktop.disconnectTitle) { desktop.disconnect(silent: false) }
                         .disabled(!desktop.canDisconnect)
                 }
             }
@@ -68,11 +68,16 @@ private struct Panel: View {
                     EmptyView()
                 } else {
                     Rectangle().fill(.background)
-                    VStack(spacing: 18) {
-                        Image(systemName: "lock.desktopcomputer").font(.system(size: 42)).foregroundStyle(.secondary)
-                        status
+                    GeometryReader { bounds in
+                        ScrollView {
+                            VStack(spacing: 16) {
+                                Image(systemName: "lock.desktopcomputer").font(.system(size: 36)).foregroundStyle(.secondary)
+                                status
+                            }
+                            .multilineTextAlignment(.center).padding(24)
+                            .frame(maxWidth: .infinity, minHeight: bounds.size.height)
+                        }
                     }
-                    .multilineTextAlignment(.center).padding(32)
                 }
             }
         }
@@ -98,18 +103,30 @@ private struct Panel: View {
                 ProgressView("正在启动或恢复 macOS…")
             }
         case .freezing:
-            ProgressView("视图已断开，等待虚拟机确认暂停…")
+            ProgressView("正在隔离工作区，等待虚拟机暂停…")
+        case .saving(let report):
+            ProgressView("虚拟机已暂停，正在保存加密快照…")
+            Text(report.summary).monospacedDigit()
+            Text("暂存于本机内存盘。保存失败将立即停机，未保存的进度会丢失。")
+                .font(.callout).foregroundStyle(.secondary)
+        case .stopping:
+            ProgressView("正在停止虚拟机，等待关机确认…")
         case .overdue:
             Text("未能按时确认冻结。保持隔离，守护进程将强制结束未响应的控制端。").foregroundStyle(.red)
         case .paused(let report):
-            Text("虚拟机已冻结").font(.title.bold())
+            Text(report.saveDuration == nil ? "虚拟机已冻结" : "虚拟机已停止，快照已保存").font(.title.bold())
+            if let elapsed = report.saveDuration, let stopped = report.stoppedAfter, let bytes = report.snapshotBytes {
+                let timing = String(format: "加密保存 %.2f 秒 · 从检测到停机 %.2f 秒", elapsed / .seconds(1), stopped / .seconds(1))
+                Text("快照 \(MachineStorage.format(bytes)) · \(timing)")
+                    .font(.headline).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            }
             Text(report.summary).monospacedDigit()
             if !report.withinBudget { Text("冻结超过 10 秒，需排查故障").foregroundStyle(.red) }
             if report.needsOptimization { Text("冻结超过 500 ms，待优化").foregroundStyle(.orange) }
             if let reason = desktop.stopReason { Text(reason).foregroundStyle(.red) }
             if let record = desktop.selected {
                 if record.isEncrypted {
-                    Text("手机解密通道已关闭。冻结保留客机内存，不能收回已读取的明文。")
+                    Text("快照仅限本次会话，由本机密钥保护。退出应用即丢弃，停机不保证内存已擦除。")
                         .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -128,7 +145,7 @@ private struct Panel: View {
                     }
                 }
                 if record.isEncrypted {
-                    Button("强制关机并锁定磁盘…", action: desktop.confirmPowerOff)
+                    Button("丢弃快照并关闭工作区…", role: .destructive, action: desktop.confirmPowerOff)
                 }
             }
         case .securing:
@@ -190,6 +207,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     private var phone = PhoneAuthorization()
     private var requestID: UUID?
     private var disk: PhoneDisk?
+    private var sessionSnapshot: SessionSnapshot?
     private var pendingCleanup: PlatformCleanupFailure?
     fileprivate var hasPendingCleanup: Bool { pendingCleanup != nil }
     private var unlocking: Task<Void, Never>?
@@ -353,8 +371,15 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     private var isolated: Bool {
         guard !VaultWarnings.shared.busy else { return false }
         if case .installing = installation { return false }
+        guard sessionSnapshot == nil, unlocking == nil, pendingCleanup == nil, disk == nil else { return false }
         guard let workspace else { return true }
         return display.isHidden && display.virtualMachine == nil && workspace.confirmedIsolated
+    }
+
+    var disconnectTitle: String {
+        if approvalCode != nil { return "取消请求" }
+        if case .activating = state { return "取消本次操作" }
+        return sessionSnapshot == nil ? "立即停机" : "冻结并保存"
     }
 
     var canDisconnect: Bool {
@@ -375,11 +400,19 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         let config = try store.configuration(at: folder, sharedNetwork: sharedNetwork, volume: volume,
                                              phoneDisk: disk, expected: expected)
         try timeMedia?.attach(to: config)
+        if sessionSnapshot != nil {
+            do { try config.validateSaveRestoreSupport() }
+            catch { throw LabError("此配置不支持保存快照。请关闭附加设备或将冻结策略改为立即停机。") }
+        }
         if let expected { try store.requireCurrent(expected, volume: volume) }
         let session = UUID()
         sessionID = session
         let authority: RuntimeAuthorization = probing ? MockAuthorization() : phone
-        return Workspace(configuration: config, phone: authority, disk: disk, networkFailure: { [weak self] error in
+        return Workspace(configuration: config, phone: authority, disk: disk, snapshot: sessionSnapshot,
+                         screenDetached: { [weak self] in
+            guard let self, sessionID == session else { return false }
+            return display.isHidden && display.virtualMachine == nil && window.firstResponder !== display
+        }, networkFailure: { [weak self] error in
             guard self?.sessionID == session else { return }
             self?.networkError = error
         }) { [weak self] next in
@@ -483,6 +516,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     @objc private func hostInactive() {
+        if !probing { discardWorkspace() }
         PhonePower.shared.revoke()
         clearBinding("主机状态已改变，请重新验证安全机。")
         display.isHidden = true
@@ -727,12 +761,21 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         guard let epoch = PhonePower.shared.currentEpoch, hasBinding, !probing, tool == nil, editor == nil, removal == nil, installation == nil, unlocking == nil, requestID == nil, selected == record,
               record.isPhoneDisk, record.problem == nil else { throw LabError("工作区已变更或不支持手机加密。") }
         if case .paused = state {
-            guard workspace != nil, let disk, disk.id == record.settings.phoneVolumeID else { throw LabError("无法确认磁盘状态。") }
-            if let issue = disk.resumeIssue { throw LabError(issue.rawValue) }
+            guard workspace != nil, sessionSnapshot != nil, let disk, disk.id == record.settings.phoneVolumeID else {
+                throw LabError("无法确认快照或磁盘状态。")
+            }
+            if let issue = disk.resumeIssue {
+                if issue == .coldBootRequired { discardWorkspace() }
+                throw LabError(issue.rawValue)
+            }
         } else {
             guard inLibrary, workspace == nil, disk == nil else { throw LabError("工作区正在使用中。") }
         }
-        try store.requireCurrent(record)
+        do { try store.requireCurrent(record) }
+        catch {
+            if workspace != nil { discardWorkspace() }
+            throw error
+        }
         let pin = try store.phonePin()
         try record.settings.requirePhone(pin)
         let scope = try record.authorizationScope()
@@ -772,7 +815,8 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 phone.queue.sync { self.phone.reset() }
                 requestID = nil
                 stopReason = error.localizedDescription
-                state = previous
+                if workspace != nil { discardWorkspace() }
+                else { state = previous }
             }
         }, rejected: { [weak self] reason in
             guard let self, requestID == request else { return }
@@ -799,6 +843,13 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                     return try PhoneDisk(in: record.folder, link: link)
                 }.value
                 try Task.checkCancellation()
+                if record.settings.effectiveFreezePolicy == .snapshot {
+                    try requireNewWork()
+                    sessionSnapshot = try await Task.detached {
+                        try SessionSnapshot(memorySize: MachineStore.guestMemorySize)
+                    }.value
+                    try Task.checkCancellation()
+                }
                 try store.requireCurrent(record)
                 try start(record, options: options, includeTimeTool: includeTimeTool)
             } catch let failure as PlatformCleanupFailure {
@@ -858,6 +909,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             lockTools()
         }
         state = next
+        if !probing, case .freezing = next, hasBinding { clearBinding(nil) }
         if case .paused(let report) = next { print(report.summary); fflush(stdout) }
         probe?.observe(next, workspace: workspace, display: display)
         if !probing {
@@ -879,7 +931,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         timeMedia = nil
         stopReason = reason
         inputID = UUID()
-        if disk != nil { closeDisk() } else { returnToLibrary() }
+        if disk != nil || sessionSnapshot != nil { closeDisk() } else { returnToLibrary() }
     }
 
     private func returnToLibrary() {
@@ -900,7 +952,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         approvalCode = nil
         phone.queue.sync { phone.reset() }
         clearBinding(nil)
-        closingFailed(.detachFailed(failure.localizedDescription))
+        closeDisk()
     }
 
     private func closingFailed(_ failure: LabState) {
@@ -912,49 +964,55 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     func closeDisk() {
-        guard workspace == nil else { return }
-        let close: () throws -> Void
-        if let pendingCleanup {
-            guard case .detachFailed = state else { return }
-            close = pendingCleanup.retryDetach
-        } else if let disk {
-            close = disk.close
-        } else { return }
+        guard workspace == nil, pendingCleanup != nil || disk != nil || sessionSnapshot != nil else { return }
+        let pending = pendingCleanup
+        let image = sessionSnapshot
+        let volume = disk
         state = .securing
         Task { [self] in
-            do {
-                try await Task.detached { try close() }.value
-                pendingCleanup = nil
-                self.disk = nil
+            let failures = await Task.detached {
+                func attempt(_ close: () throws -> Void) -> String? {
+                    do { try close(); return nil }
+                    catch { return error.localizedDescription }
+                }
+                return (volume: attempt { try volume?.close() },
+                        snapshot: attempt { try image?.close() },
+                        earlier: attempt { try pending?.retryDetach() })
+            }.value
+            if failures.volume == nil { disk = nil }
+            if failures.snapshot == nil { sessionSnapshot = nil }
+            if failures.earlier == nil { pendingCleanup = nil }
+            if let message = failures.volume ?? failures.snapshot ?? failures.earlier {
+                closingFailed(.detachFailed(message))
+            } else {
                 returnToLibrary()
-            } catch {
-                closingFailed(.detachFailed(pendingCleanup?.localizedDescription ?? error.localizedDescription))
             }
         }
     }
 
     func confirmPowerOff() {
-        guard case .paused = state, disk != nil else { return }
+        guard case .paused = state, sessionSnapshot != nil else { return }
         let alert = NSAlert()
-        alert.messageText = "结束进程并锁定磁盘？"
-        alert.informativeText = "强制关机相当于断电，未保存的内容会丢失，可能损坏数据。"
-        if resumeIssue == nil { alert.informativeText += "建议先恢复，在虚拟机内正常关机。" }
+        alert.messageText = "丢弃本次快照？"
+        alert.informativeText = "应用进度将丢失，不会删除系统盘。下次需要重新批准并冷启动。"
         alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "强制关机并锁定").hasDestructiveAction = true
-        if alert.runModal() == .alertSecondButtonReturn, case .paused = state { powerOff() }
+        alert.addButton(withTitle: "丢弃快照").hasDestructiveAction = true
+        let original = sessionID
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertSecondButtonReturn,
+                  self.sessionID == original, case .paused = self.state else { return }
+            self.discardWorkspace()
+        }
     }
 
-    private func powerOff() {
-        guard let workspace else { return }
-        let session = sessionID
+    private func discardWorkspace() {
+        guard let workspace, !probing else { return }
+        requestID = nil
+        approvalCode = nil
         display.isHidden = true
+        window?.makeFirstResponder(nil)
         display.virtualMachine = nil
-        state = .securing
-        workspace.stop { [weak self] error in
-            guard let self, sessionID == session else { return }
-            if let error { closingFailed(.failed(error.localizedDescription)) }
-            else { finishSession(reason: nil) }
-        }
+        workspace.discardSession()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1001,6 +1059,10 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
         switch state {
         case .locked, .stopped: return .terminateNow
+        case .freezing, .saving, .stopping, .overdue:
+            quitAfterClosing = true
+            discardWorkspace()
+            return .terminateLater
         case .securing:
             quitAfterClosing = true
             return .terminateLater
@@ -1010,18 +1072,24 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             return .terminateLater
         default: break
         }
-        disconnect(silent: false)
+        let original = sessionID
         let alert = NSAlert()
-        alert.messageText = "测试机尚未关机"
-        alert.informativeText = "强制退出相当于断电，可能损坏数据。"
-        if resumeIssue == nil { alert.informativeText += "建议恢复后在虚拟机内选择苹果菜单 → 关机。" }
-        alert.addButton(withTitle: "保留工作区")
-        alert.addButton(withTitle: "强制退出").hasDestructiveAction = true
+        if case .paused = state {
+            alert.messageText = "退出并丢弃加密快照？"
+            alert.informativeText = "未保存的应用进度将丢失。系统盘会保留。"
+        } else {
+            alert.messageText = "结束本次工作区并退出？"
+            alert.informativeText = "强制退出相当于断电，可能损坏数据。不会保存运行状态。"
+        }
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "结束并退出").hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-        guard disk != nil else { return .terminateNow }
+        guard sessionID == original, workspace != nil else {
+            if case .locked = state { return .terminateNow }
+            return .terminateCancel
+        }
         quitAfterClosing = true
-        if workspace != nil { powerOff() }
-        else if case .detachFailed = state { closeDisk() }
+        discardWorkspace()
         return .terminateLater
     }
 

@@ -100,6 +100,8 @@ internal object PairingChecks {
         check(decoder.decode(discovery.substring(19)).contentEquals((nonce + pin.copyOf(32)).sha256()))
         val manual = PairingWindow.manual()
         check(manual.accepts(signingKey, "GrapheneAnchor/enroll".toByteArray().sha256(), "127.0.0.1"))
-        check(!manual.accepts(signingKey, issued, mac) && !manual.permits(Permission.PAIR, true))
+        check(!manual.accepts(signingKey, issued, mac))
+        check(manual.permits(Permission.PAIR, true) && manual.permits(Permission.PAIR, false))
+        check(manual.permits(Permission.PRESENCE, true) && !manual.permits(Permission.PRESENCE, false))
     }
 }

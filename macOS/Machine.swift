@@ -11,6 +11,10 @@ enum ClockStyle: String, Codable, CaseIterable {
     case system, twelve, twentyFour
 }
 
+enum FreezePolicy: String, Codable, CaseIterable {
+    case stop, snapshot
+}
+
 struct MachineSettings: Codable, Equatable {
     var name: String = "我的工作区"
     var sharedNetwork = true
@@ -21,6 +25,9 @@ struct MachineSettings: Codable, Equatable {
     var encryptedDisk: Bool? = nil
     var phoneVolumeID: Data? = nil
     var phoneFingerprint: Data? = nil
+    var freezePolicy: FreezePolicy? = nil
+
+    var effectiveFreezePolicy: FreezePolicy { freezePolicy ?? .stop }
 
     var volumeLabel: String? {
         phoneVolumeID?.prefix(8).map { String(format: "%02X", $0) }.joined()
@@ -82,6 +89,7 @@ struct MachineRecord: Identifiable, Equatable {
 }
 
 final class MachineStore {
+    static let guestMemorySize: UInt64 = 8 * 1024 * 1024 * 1024
     struct StagingFolder {
         let url: URL
         fileprivate let identity: FileIdentity
@@ -732,7 +740,7 @@ final class MachineStore {
         config.platform = platform
         config.bootLoader = VZMacOSBootLoader()
         config.cpuCount = 4
-        config.memorySize = 8 * 1024 * 1024 * 1024
+        config.memorySize = Self.guestMemorySize
         config.graphicsDevices = [graphics]
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
         if sharedNetwork {

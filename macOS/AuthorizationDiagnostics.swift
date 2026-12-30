@@ -3,6 +3,7 @@ import Foundation
 
 enum AuthorizationDiagnostics {
     static func run() throws {
+        try checkFreezeSettings()
         try checkVerificationCode()
         let signer = P256.Signing.PrivateKey()
         let certificate = try PhoneProof.randomBytes()
@@ -314,6 +315,23 @@ enum AuthorizationDiagnostics {
         guard (try? group.isFresh(replaced)) == nil else { throw PhoneError.order }
         print("通过：操作后须由原在线会话的新普通挑战确认，拒绝在途应答、超时、限时验证及会话替换。")
         print("通过：限时验证仅限已建立的同组会话，拒绝跨设备、跨代次和新增授权。")
+    }
+
+    private static func checkFreezeSettings() throws {
+        let old = Data(#"{"name":"旧设置","sharedNetwork":true,"clock":"system"}"#.utf8)
+        let decoder = JSONDecoder()
+        var settings = try decoder.decode(MachineSettings.self, from: old)
+        guard settings.effectiveFreezePolicy == .stop else { throw PhoneError.order }
+        for policy in FreezePolicy.allCases {
+            settings.freezePolicy = policy
+            let encoded = try JSONEncoder().encode(settings)
+            guard try decoder.decode(MachineSettings.self, from: encoded).effectiveFreezePolicy == policy else {
+                throw PhoneError.order
+            }
+        }
+        let invalid = Data(#"{"name":"无效","sharedNetwork":true,"clock":"system","freezePolicy":"unknown"}"#.utf8)
+        guard (try? decoder.decode(MachineSettings.self, from: invalid)) == nil else { throw PhoneError.order }
+        print("通过：旧工作区默认停机，冻结策略可持久化，拒绝未知策略。")
     }
 
     private static func checkVerificationCode() throws {

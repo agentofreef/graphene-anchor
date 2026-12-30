@@ -68,6 +68,11 @@ internal class ApprovalView(
         val approvals = sessions.filter { it.request?.permission != Permission.PRESENCE }
             .sortedBy { it.startedAt != null }
         val home = if (pin != null && devices.isEmpty()) PhonePage.BIND else PhonePage.DEVICES
+        val pairingBlock = when {
+            devices.values.any { it != null } -> R.string.revocation_incomplete
+            devices.size > 1 -> R.string.multiple_macs
+            else -> null
+        }
         val modal = backgroundExpired || pin == null || approvals.isNotEmpty() || window != null || nameDevice != null
 
         fun presence(device: String): Screen? {
@@ -260,7 +265,13 @@ internal class ApprovalView(
     }
 
     private fun showBinding(state: State) = with(column) {
-        heading("绑定 Mac")
+        heading(if (state.devices.isEmpty()) PhonePage.BIND.title else context.getString(R.string.reenroll))
+        state.pairingBlock?.let { return@with showPairingBlock(it) }
+        line(context.getString(R.string.single_mac), 15, muted, 14)
+        if (state.devices.isNotEmpty()) {
+            line("原 Mac 已保存手机资料时，请在「连接设置」中选择手动登记。", 15)
+            button(PhonePage.CONNECTION.title, Style.PLAIN) { navigate(PhonePage.CONNECTION) }
+        }
         state.screens.firstOrNull()?.status?.takeUnless { it == "等待 Mac 请求" }?.let {
             line(it, 15, danger, 14)
         }
@@ -289,6 +300,11 @@ internal class ApprovalView(
             if (!connected) alpha = 0.5f
         }
         line(context.getString(R.string.pair_help), 15, muted, 14)
+    }
+
+    private fun showPairingBlock(message: Int): Unit = with(column) {
+        line(context.getString(message), 15, danger, 14)
+        button(context.getString(R.string.back_to_devices), Style.PLAIN) { navigate(PhonePage.DEVICES) }
     }
 
     private fun pairingCountdown(window: PairingWindow) = with(column) {
@@ -346,6 +362,7 @@ internal class ApprovalView(
 
     private fun showDevices(state: State) = with(column) {
         heading(PhonePage.DEVICES.title)
+        state.pairingBlock?.let { line(context.getString(it), 15, danger, 14) }
         state.devices.keys.forEachIndexed { index, device ->
             if (index > 0) divider(16)
             deviceSummary(state, device)
@@ -353,16 +370,18 @@ internal class ApprovalView(
         }
         divider(20)
         if (state.sessions.isEmpty()) {
+            if (state.pairingBlock != null) return@with
             line(context.getString(R.string.idle))
+            line(context.getString(R.string.single_mac), 15, muted, 14)
             state.screens.firstOrNull()?.status?.takeUnless { it == "等待 Mac 请求" }?.let { line(it, 14) }
             button(PhonePage.CONNECTION.title, Style.PLAIN) { navigate(PhonePage.CONNECTION) }
+            button(context.getString(R.string.reenroll), Style.SECONDARY) { navigate(PhonePage.BIND) }
         } else {
             line(context.getString(R.string.presence_scope), 14)
             if (state.eligible == null && state.backgroundUntil == null) {
                 button(if (state.sessions.size == 1) "锁定连接" else "锁定全部会话", Style.SECONDARY, 16, lockAll)
             }
         }
-        if (state.sessions.isEmpty()) button(context.getString(R.string.bind_another), Style.SECONDARY) { navigate(PhonePage.BIND) }
     }
 
     private fun LinearLayout.deviceSummary(state: State, device: String) {
@@ -392,13 +411,14 @@ internal class ApprovalView(
 
     private fun showDetail(state: State, device: String) = with(column) {
         val approving = state.approvals.isNotEmpty()
+        val otherRevocation = state.devices.any { (id, status) -> id != device && status != null }
         val backLabel = when {
             confirming -> R.string.cancel
             approving -> R.string.back_to_approval
             else -> R.string.back_to_devices
         }
         button(context.getString(backLabel), Style.PLAIN, 0) { back() }.layoutParams.width = WRAP_CONTENT
-        if (confirming) {
+        if (confirming && !otherRevocation) {
             heading(context.getString(R.string.confirm_revoke))
             identifier("Mac ID", device)
             line(context.getString(R.string.revoke_effect))
@@ -422,7 +442,9 @@ internal class ApprovalView(
                 }
             }
         }
-        if (!approving) {
+        if (otherRevocation) {
+            line(context.getString(R.string.revocation_incomplete), 15, danger, 14)
+        } else if (!approving) {
             when (state.devices[device]) {
                 ClientRegistry.Revocation.PENDING -> Unit
                 ClientRegistry.Revocation.FAILED -> button("重试撤销", Style.DESTRUCTIVE, 24) { forget(device) }
@@ -580,6 +602,7 @@ internal class ApprovalView(
             button(if (state.address == null) "开启 Wi-Fi 直连" else "关闭 Wi-Fi 直连", Style.SECONDARY, 18, toggleLan)
             button(PhonePage.BACKGROUND.title, Style.PLAIN) { navigate(PhonePage.BACKGROUND) }
             divider(24)
+            state.pairingBlock?.let { return@with showPairingBlock(it) }
             line(context.getString(R.string.manual_help), 14, muted, 16)
             button("手动登记（含模拟器）", Style.PLAIN) { pair(PairingWindow.manual()) }
         } else button("锁定全部会话", Style.DESTRUCTIVE, 18, lockAll)

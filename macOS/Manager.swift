@@ -7,7 +7,7 @@ private extension MachineRecord {
     }
 }
 
-private extension MachineStorage {
+extension MachineStorage {
     var allocatedText: String { Self.format(allocatedBytes) }
     var capacityText: String { Self.format(capacityBytes) }
 
@@ -240,6 +240,13 @@ struct Manager: View {
             if record.isPhoneDisk {
                 Divider()
                 PhoneDiskInfo(volumeID: settings.phoneVolumeID)
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("冻结时：\(settings.effectiveFreezePolicy.title)", systemImage: "exclamationmark.triangle")
+                        .fontWeight(.medium)
+                    FreezePolicyNotice(policy: settings.effectiveFreezePolicy)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(16).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -333,12 +340,16 @@ struct LaunchControls: View {
 
     private var canProvision: Bool { !resuming && desktop.supportsSetup(record) }
     private var quick: Bool { canProvision && (quickChoice ?? desktop.preferQuickSetup) }
+    private var restoringSnapshot: Bool {
+        guard resuming, case .paused(let report) = desktop.state else { return false }
+        return report.saveDuration != nil
+    }
 
     var body: some View {
         if record.isPhoneDisk, record.problem == nil {
             VStack(spacing: 12) {
                 if resuming {
-                    PhoneDiskInfo(volumeID: record.settings.phoneVolumeID)
+                    PhoneDiskInfo(volumeID: record.settings.phoneVolumeID, restoringSnapshot: restoringSnapshot)
                 }
                 if let code = desktop.approvalCode {
                     Text("请在 Android 上批准本次运行").font(.title2.bold())
@@ -379,7 +390,7 @@ struct LaunchControls: View {
             }
             if let issue { Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             Button(action: submit) {
-                Label(resuming ? "请求手机授权并恢复" : (quick ? "请求手机授权并快速设置" : "请求手机授权并进入全屏"),
+                Label(launchTitle,
                       systemImage: "play.fill")
                     .padding(.horizontal, 10)
             }
@@ -387,6 +398,12 @@ struct LaunchControls: View {
             .disabled(quick && (guestPassword.isEmpty || confirmation.isEmpty))
         }
         .textFieldStyle(.roundedBorder)
+    }
+
+    private var launchTitle: String {
+        if restoringSnapshot { return "请求原安全机授权并恢复快照" }
+        if resuming { return "请求手机授权并恢复" }
+        return quick ? "请求手机授权并快速设置" : "请求手机授权并进入全屏"
     }
 
     private func clearInputs() {

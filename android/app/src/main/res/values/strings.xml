@@ -13,7 +13,10 @@
     <string name="waiting">正在等待 Mac 发起挑战。</string>
     <string name="deny">拒绝</string>
     <string name="revoke">撤销授权</string>
-    <string name="bind_another">绑定其他 Mac</string>
+    <string name="reenroll">重新登记原 Mac</string>
+    <string name="single_mac">本机一次只绑定一台 Mac。换机前，请在「查看 Mac 详情」中撤销原 Mac。</string>
+    <string name="multiple_macs">检测到多台已登记的 Mac，已暂停授权和登记。请核对 Mac ID，在各自的详情中逐台撤销，直至只保留一台或全部撤销。</string>
+    <string name="revocation_incomplete">撤销尚未完成，已暂停授权和登记。若撤销失败，请在对应的 Mac 详情中重试。</string>
     <string name="scan_mac">扫描 Mac 二维码</string>
     <string name="enable_code">校验码登录</string>
     <string name="wifi_direct">Wi-Fi 直连</string>
@@ -25,7 +28,7 @@
     <string name="pair_verify">请保持手机解锁并留在本页。收到登记请求后，核对来源 IP、Mac 签名 ID 和两端完整的核对码，一致才点「登记设备」。</string>
     <string name="manual_help">仅限原安全机重新登记或模拟器实验。原安全机请开启直连，模拟器请关闭直连。</string>
     <string name="manual_wait">请在已保存本机资料的 Mac 上选「重置并重新登记…」，核对手机资料 ID 后请求重新登记。模拟器请先用实验脚本固定资料。</string>
-    <string name="bind_after_lock">请先锁定当前连接，再绑定其他 Mac。</string>
+    <string name="bind_after_lock">请先锁定当前连接，再重新登记原 Mac。</string>
     <string name="presence_scope">在线验证仅确认设备身份。打开系统盘或文件仍需单独批准。</string>
     <string name="disconnected">未连接</string>
     <string name="mac_model">机型（Mac 自报）：%1$s</string>
