@@ -10,7 +10,9 @@ plugins {
 
 android {
     namespace = "local.grapheneanchor.phone"
-    compileSdk = 36
+    compileSdk {
+        version = release(36) { minorApiLevel = 1 }
+    }
 
     buildFeatures {
         buildConfig = true
@@ -20,7 +22,7 @@ android {
         applicationId = "local.grapheneanchor.phone"
         minSdk = 36
         targetSdk = 36
-        versionCode = 5
+        versionCode = 6
         versionName = "1.0.1"
     }
 }

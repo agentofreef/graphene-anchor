@@ -6,7 +6,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
+import android.text.format.DateFormat
+import java.util.Date
 import java.util.UUID
 
 /** One pair of controls per uninterrupted background session, including timer renewals. */
@@ -17,6 +20,14 @@ internal class BackgroundNotice(context: Context, private val channel: String) {
         const val STOP = "local.grapheneanchor.phone.STOP_VERIFICATION"
         const val DISMISS = "local.grapheneanchor.phone.DISMISS_VERIFICATION"
         private const val REVISION = "local.grapheneanchor.phone.NOTIFICATION_REVISION"
+
+        // Presentation only. Permission to promote never grants or renews a session.
+        fun liveUpdatesAllowed(context: Context): Boolean? {
+            if (Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) return null
+            return runCatching {
+                context.getSystemService(NotificationManager::class.java)?.canPostPromotedNotifications()
+            }.getOrNull()
+        }
 
         fun canUpgrade(importance: Int, chosenImportance: Boolean, chosenSound: Boolean, visibility: Int) =
             importance == NotificationManager.IMPORTANCE_LOW && !chosenImportance && !chosenSound &&
@@ -50,6 +61,9 @@ internal class BackgroundNotice(context: Context, private val channel: String) {
         // The lock screen may expose the whole notification. Never include identities or request details.
         return Notification.Builder(context, channel)
             .setContentTitle(context.getString(R.string.background_notification))
+            .setCategory(Notification.CATEGORY_STOPWATCH)
+            .setContentText(context.getString(R.string.background_ends_at,
+                DateFormat.getTimeFormat(context).format(Date(displayUntil))))
             .setDeleteIntent(dismiss)
             .addAction(action)
             .setSmallIcon(R.drawable.anchor)
@@ -57,7 +71,13 @@ internal class BackgroundNotice(context: Context, private val channel: String) {
             .setOngoing(true).setOnlyAlertOnce(true).setLocalOnly(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addExtras(Bundle().apply { putInt(REVISION, revision) })
-            .setWhen(displayUntil).setUsesChronometer(true).setChronometerCountDown(true)
+            .setWhen(displayUntil).setShowWhen(true).setUsesChronometer(true).setChronometerCountDown(true)
+            .apply {
+                if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1 &&
+                    liveUpdatesAllowed(context) == true) {
+                    setRequestPromotedOngoing(true)
+                }
+            }
             .setContentIntent(open).build()
     }
 

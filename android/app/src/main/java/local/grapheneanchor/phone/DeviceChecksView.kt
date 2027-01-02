@@ -31,10 +31,9 @@ internal class DeviceChecksView(context: Context) : LinearLayout(context) {
         setPadding(14.dp, 4.dp, 14.dp, 4.dp)
     }
 
-    fun startup(checks: StartupChecks, notificationsAsked: Boolean, open: (SetupAction) -> Unit) {
-        fun item(name: String, ok: Boolean?, pass: String, fix: String, action: SetupAction?) {
+    fun startup(checks: StartupChecks, notificationsAsked: Boolean, showDisplaySettings: Boolean, open: (SetupAction) -> Unit) {
+        fun setting(name: String, ok: Boolean?, status: String, action: SetupAction?) {
             if (childCount > 0) divider()
-            val status = when (ok) { true -> pass; false -> fix; null -> "手动检查" }
             row(68).apply {
                 icon(ok)
                 label(name, 16, Color.BLACK, stretch = true).setPaddingRelative(10.dp, 0, 4.dp, 0)
@@ -52,9 +51,22 @@ internal class DeviceChecksView(context: Context) : LinearLayout(context) {
             }
         }
 
+        fun item(name: String, ok: Boolean?, pass: String, fix: String, action: SetupAction?) {
+            setting(name, ok, when (ok) { true -> pass; false -> fix; null -> "手动检查" }, action)
+        }
+
         val request = checks.notifications == false && !notificationsAsked
         item("通知栏通知", checks.notifications, "已开启", if (request) "去开启" else "通知设置",
             if (request) SetupAction.NOTIFICATIONS else SetupAction.NOTIFICATION_SETTINGS)
+        if (showDisplaySettings && checks.notifications == true) {
+            val screen = LockScreenNotice.read(context)
+            val action = if (screen == LockScreenNotice.SYSTEM_HIDDEN) SetupAction.LOCK_SCREEN_SETTINGS
+                else SetupAction.COUNTDOWN_SETTINGS
+            setting("锁屏倒计时", null, screen.label, action)
+            if (BackgroundNotice.liveUpdatesAllowed(context) == false) {
+                setting("实时更新", null, "使用普通通知", SetupAction.LIVE_UPDATE_SETTINGS)
+            }
+        }
         item("后台运行", checks.background, "未受限", "解除限制", SetupAction.BACKGROUND)
         item("电池优化", checks.battery, "已豁免", "申请豁免", SetupAction.BATTERY)
         val lockFix = when (checks.lockStatus) {

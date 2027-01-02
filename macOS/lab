@@ -156,6 +156,11 @@ if [[ $name == InstallLab ]]; then
 fi
 
 xpc=Contents/XPCServices/GrapheneAnchorCrypto.xpc
+xpc2=Contents/XPCServices/GrapheneAnchorCrypto2.xpc
+info2="$stage/Crypto2.plist"
+cp -X "$service/Info.plist" "$info2"
+plutil -replace CFBundleIdentifier -string local.grapheneanchor.crypto2 "$info2"
+plutil -replace CFBundleName -string GrapheneAnchorCrypto2 "$info2"
 guest=Contents/Resources/GuestTransfer.app
 guestSrc="$here/GuestTransfer"
 monitor=Contents/Resources/WorkspaceMonitor.app
@@ -174,6 +179,7 @@ bind_service_hash() {
 }
 hostRequirement="identifier \"local.grapheneanchor.$name\" and info[CFBundleIdentifier] = \"local.grapheneanchor.$name\" and info[CFBundleExecutable] = \"$name\" and info[GrapheneAnchorLabBuilder] = \"macOS/lab\" and entitlement[com.apple.security.virtualization] exists"
 serviceRequirement='identifier "local.grapheneanchor.crypto" and info[CFBundleIdentifier] = "local.grapheneanchor.crypto" and info[CFBundleExecutable] = "GrapheneAnchorCrypto" and info[CFBundlePackageType] = "XPC!"'
+serviceRequirement2=${serviceRequirement//local.grapheneanchor.crypto/local.grapheneanchor.crypto2}
 if [[ $mode == app ]]; then
     hostRequirement+=' and ! (info[GrapheneAnchorLabCLI] exists)'
 fi
@@ -184,21 +190,25 @@ verify_layout() {
     local dirs=(Contents Contents/MacOS Contents/Resources Contents/_CodeSignature)
     local files=(Contents/Info.plist "Contents/MacOS/$name" Contents/Resources/AppIcon.icns Contents/_CodeSignature/CodeResources)
     if [[ -n $usbProfile ]]; then files+=(Contents/embedded.provisionprofile); fi
-    if [[ $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup || $layout == preTransfer ]]; then
+    if [[ $layout == current ]]; then
+        dirs+=("$xpc2" "$xpc2/Contents" "$xpc2/Contents"/{MacOS,_CodeSignature})
+        files+=("$xpc2/Contents/Info.plist" "$xpc2/Contents/MacOS/GrapheneAnchorCrypto" "$xpc2/Contents/_CodeSignature/CodeResources")
+    fi
+    if [[ $layout == current || $layout == single || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup || $layout == preTransfer ]]; then
         dirs+=(Contents/XPCServices "$xpc" "$xpc/Contents" "$xpc/Contents"/{MacOS,_CodeSignature})
         files+=("$xpc/Contents/Info.plist" "$xpc/Contents/MacOS/GrapheneAnchorCrypto" "$xpc/Contents/_CodeSignature/CodeResources")
     fi
-    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
         dirs+=("$guest" "$guest/Contents" "$guest/Contents"/{MacOS,_CodeSignature})
         files+=("$guest/Contents/Info.plist" "$guest/Contents/MacOS/GuestTransfer" "$guest/Contents/_CodeSignature/CodeResources")
     fi
-    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy ) ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single || $layout == preMonitor || $layout == prePrivacy ) ]]; then
         dirs+=("$setup" "$setup/Contents" "$setup/Contents"/{MacOS,Resources,_CodeSignature})
         files+=("$setup/Contents/Info.plist" "$setup/Contents/MacOS/WorkspaceSetup" "$setup/Contents/_CodeSignature/CodeResources"
                 "$setup/Contents/Resources/AnchorMark.svg" "$setup/Contents/Resources/AppIcon.icns")
         if [[ $layout != prePrivacy ]]; then files+=("$setup/Contents/Resources/PrivacyDefaults.mobileconfig"); fi
     fi
-    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single ) ]]; then
         dirs+=("$monitor" "$monitor/Contents" "$monitor/Contents"/{MacOS,Resources,_CodeSignature})
         files+=("$monitor/Contents/Info.plist" "$monitor/Contents/MacOS/WorkspaceMonitor"
                 "$monitor/Contents/_CodeSignature/CodeResources" "$monitor/Contents/Resources/AppIcon.icns")
@@ -216,14 +226,18 @@ verify_layout() {
 
 verify_app() {
     local layout=${2:-current}
-    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
         verify_code "$1/$guest" "$guestRequirement$signerRequirement" '' "$signatureFlags" || return 1
     fi
-    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy ) ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single || $layout == preMonitor || $layout == prePrivacy ) ]]; then
         verify_code "$1/$setup" "$setupRequirement$signerRequirement" '' "$signatureFlags" || return 1
     fi
-    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == single ) ]]; then
         verify_code "$1/$monitor" "$monitorRequirement$signerRequirement" '' "$signatureFlags" || return 1
+    fi
+    if [[ $layout == current ]]; then
+        verify_code "$1/$xpc2" "$serviceRequirement2$signerRequirement" "$serviceGrants" "$signatureFlags" &&
+            cmp -s "$1/$xpc2/Contents/Info.plist" "$info2" || return 1
     fi
     verify_layout "$1" "$layout" &&
         verify_code "$1/$xpc" "$serviceRequirement$signerRequirement" "$serviceGrants" "$signatureFlags" &&
@@ -238,7 +252,11 @@ verify_previous() {
             if [[ -e "$1/$setup" || -L "$1/$setup" ]]; then
                 if [[ -e "$1/$setup/Contents/Resources/PrivacyDefaults.mobileconfig" ]]; then
                     if [[ -e "$1/$monitor" || -L "$1/$monitor" ]]; then
-                        verify_app "$1"
+                        if [[ -e "$1/$xpc2" || -L "$1/$xpc2" ]]; then
+                            verify_app "$1"
+                        else
+                            verify_app "$1" single
+                        fi
                     else
                         verify_app "$1" preMonitor
                     fi
@@ -304,6 +322,12 @@ if [[ -n $usbProfile || ( ! -e "$build/$key" && ! -L "$build/$key" ) ]]; then
         bind_service_hash "$product/$monitor" GrapheneAnchorMonitorHash
     fi
     xcrun swiftc -O "${serviceFlags[@]}" "${serviceSources[@]}" -o "$helper/Contents/MacOS/GrapheneAnchorCrypto"
+    # Each GA05 key lives in its own launchd service. Bind both signed peers to the host.
+    mkdir -p "$product/$xpc2/Contents/MacOS"
+    cp -X "$info2" "$product/$xpc2/Contents/Info.plist"
+    cp -X "$helper/Contents/MacOS/GrapheneAnchorCrypto" "$product/$xpc2/Contents/MacOS/GrapheneAnchorCrypto"
+    codesign -f -s "$signer" --timestamp=none --options runtime --entitlements "$serviceGrants" "$product/$xpc2"
+    bind_service_hash "$product/$xpc2" GrapheneAnchorCrypto2Hash
     codesign -f -s "$signer" --timestamp=none --options runtime --entitlements "$serviceGrants" "$helper"
     bind_service_hash "$helper"
     cp -X "$info" "$contents/Info.plist"
@@ -335,6 +359,7 @@ else
         bind_service_hash "$cached/$setup" GrapheneAnchorSetupHash
         bind_service_hash "$cached/$monitor" GrapheneAnchorMonitorHash
     fi
+    bind_service_hash "$cached/$xpc2" GrapheneAnchorCrypto2Hash
     bind_service_hash "$cached/$xpc"
 fi
 if [[ -L "$build/$key" ]] || ! verify_app "$cached" ||

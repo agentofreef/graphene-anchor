@@ -93,10 +93,29 @@ final class PhoneContinuationGroup: @unchecked Sendable {
         try lock.withLock {
             guard members[header] == nil, !continuing(in: peer.epoch),
                   PhonePower.shared.accepts(peer.epoch) else { throw PhoneError.order }
+            let current = members.filter { $0.value.peer.epoch == peer.epoch }
+            guard current.values.allSatisfy({ $0.peer == peer }),
+                  permission != .presence || !current.values.contains(where: { $0.permission == .presence })
+            else { throw PhoneError.order }
             if permission.isBackup {
                 guard canStartBackup(peer) else { throw PhoneError.order }
-            } else if members.values.contains(where: { $0.peer.epoch == peer.epoch && $0.permission.isBackup }) {
+            } else if current.values.contains(where: { $0.permission.isBackup }) {
                 throw PhoneError.order
+            }
+            if permission.isOpeningDisk || permission.isCreatingDisk {
+                // Reserve before asking the phone. A new challenge, format or
+                // connection must not open the same volume a second time.
+                guard header.count == 165, header.starts(with: Data("GA03".utf8) + Data([permission.rawValue]))
+                else { throw PhoneError.order }
+                let volume = header.dropFirst(37).prefix(32)
+                let disks = current.filter { _, member in
+                    member.permission.isOpeningDisk || member.permission.isCreatingDisk
+                }
+                guard disks.count < PhonePower.maximumWorkspaces,
+                      disks.allSatisfy({ other, member in
+                          permission.isOpeningDisk && member.permission.isOpeningDisk &&
+                              !other.dropFirst(37).prefix(32).elementsEqual(volume)
+                      }) else { throw PhoneError.order }
             }
             members[header] = Member(peer: peer, permission: permission)
         }
@@ -149,9 +168,14 @@ final class PhoneContinuationGroup: @unchecked Sendable {
         }
     }
 
-    func remove(_ peer: Binding, header: Data) {
+    // Check the group and remove the member together. A concurrent delegation
+    // must not turn a background group change into an independent shutdown.
+    @discardableResult func remove(_ peer: Binding, header: Data) -> Bool {
         lock.withLock {
-            if members[header]?.peer == peer { members[header] = nil }
+            guard let member = members[header], member.peer == peer else { return false }
+            defer { members[header] = nil }
+            return member.permission.isOpeningDisk && member.stage == .established &&
+                hasPresence(peer) && !continuing(in: peer.epoch)
         }
     }
 }

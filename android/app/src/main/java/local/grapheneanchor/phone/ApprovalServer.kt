@@ -564,9 +564,17 @@ internal class ApprovalServer(
                     invitation != null -> "$reason。请核对两端身份后重新发起。"
                     else -> reason
                 }
+                val keepVault = closeFiles && (workKeySent || pageVolumeKey != null) &&
+                    linkedPresence?.isVerifiedPresence() == true &&
+                    guestVolume?.keepsVaultOnClose(
+                        sessions.mapNotNull { it.guestVolume },
+                        foreground = window == null && runCatching { available() }.getOrDefault(false),
+                        failure = failure
+                    ) == true
                 invalidateLocked(status) { candidate ->
                     candidate === this || (guestVolume != null && candidate.linkedVolume === guestVolume) ||
-                        (closeFiles && candidate.isFileFor(protocol.clientKey)) ||
+                        (closeFiles && candidate.isFileFor(protocol.clientKey) &&
+                            (!keepVault || candidate.linkedPresence !== linkedPresence)) ||
                         (closeDevice && (candidate.linkedPresence === this ||
                             (candidate.phase != Phase.HANDSHAKE && candidate.device == device)))
                 }
@@ -697,6 +705,14 @@ internal class ApprovalServer(
                 if (protocol.permission.needsData || protocol.permission.isGuestOperation || cold != null) {
                     val presence = sessions.single {
                         it.identity === identity && it.link === link && it.isVerifiedPresence() && it.protocol.samePeers(protocol)
+                    }
+                    if (protocol.permission.volumeFormat != null) {
+                        // Setting linkedPresence reserves the slot under this same lock,
+                        // even before PENDING. Removing this session releases only its slot.
+                        protocol.checkDiskAdmission(sessions.mapNotNull { other ->
+                            if (other.linkedPresence !== presence) null
+                            else other.protocol.takeIf { it.permission.volumeFormat != null }
+                        })
                     }
                     linkedPresence = presence
                     backup = cold

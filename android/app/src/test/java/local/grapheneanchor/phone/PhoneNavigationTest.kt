@@ -4,6 +4,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PhoneNavigationTest {
+    @Test fun creatingADiskKeepsDisconnectAvailableWithoutDuplicatingTheHeaderAction() {
+        for (permission in listOf(Permission.CREATE, Permission.CREATE_LOCAL, Permission.CREATE_SESSION)) {
+            // The footer is independent of whether the Mac is ready for timed verification.
+            assertEquals(SessionLock.FOOTER, sessionLock(permission, 2, timed = false))
+            assertEquals(SessionLock.NONE, sessionLock(permission, 2, timed = true))
+        }
+        for (permission in listOf(Permission.OPEN, Permission.OPEN_LOCAL, Permission.OPEN_SESSION)) {
+            assertEquals(SessionLock.NONE, sessionLock(permission, 2, timed = false))
+        }
+        assertEquals(SessionLock.HEADER, sessionLock(Permission.PREVIEW, 2, timed = false))
+        assertEquals(SessionLock.HEADER, sessionLock(null, 3, timed = false))
+        assertEquals(SessionLock.NONE, sessionLock(Permission.CREATE_SESSION, 1, timed = false))
+    }
+
     @Test fun loginStaysWithTheTappedMacOrIsCancelled() {
         val login = PhonePage.LOGIN
         assertEquals("A", login.loginDevice("A", setOf("A"), true))

@@ -78,6 +78,7 @@ final class WorkspaceAccess: ObservableObject {
     private let library: URL
     private let cleanup: WorkspaceFolderCleanup
     private let available: () -> Bool
+    private let canAttachUSB: () -> Bool
     private var closed = false
     private var channel: TransferWire?
     private var task: Task<Void, Never>?
@@ -103,7 +104,7 @@ final class WorkspaceAccess: ObservableObject {
 
     init(workspace: Workspace, window: NSWindow, pin: PhonePin, volume: Data, epoch: UUID,
          disk: PhoneAuthorization, library: URL, cleanup: WorkspaceFolderCleanup,
-         setup: SetupOffer?, available: @escaping () -> Bool) throws {
+         setup: SetupOffer?, canAttachUSB: @escaping () -> Bool, available: @escaping () -> Bool) throws {
         self.setup = setup
         showingSetupHelp = setup?.plan.tools.isEmpty == false
         self.workspace = workspace
@@ -115,6 +116,7 @@ final class WorkspaceAccess: ObservableObject {
         self.library = library
         self.cleanup = cleanup
         self.available = available
+        self.canAttachUSB = canAttachUSB
         diskHeader = try disk.runningHeaderHash(volume: volume, epoch: epoch)
         devices.disconnected = { [weak self] id in
             guard let self, attached == id else { return }
@@ -514,6 +516,7 @@ final class WorkspaceAccess: ObservableObject {
     }
 
     func attach(_ choice: WorkspaceUSBChoice) {
+        guard canAttachUSB() else { status = "请先在另一台虚拟机中归还 USB 设备。"; return }
         guard !busy, attached == nil, choice.eligible, choice.connected,
               devices.choices.contains(where: { $0 === choice }) else { return }
         do {

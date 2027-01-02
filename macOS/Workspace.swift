@@ -757,7 +757,8 @@ final class Workspace: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListene
                     } catch { issue = "系统盘已保存，未能确认备份所需的关机记录。请重新启动并正常关机。" }
                 } catch { issue = "未保存本次固件状态。请保持手机授权直至关机完成。" }
                 gate.async { [self] in
-                    phone.reset()
+                    if issue == nil { phone.finishVerifiedWorkspace() }
+                    else { phone.reset() }
                     publish(.stopped(issue))
                 }
             }
@@ -765,7 +766,11 @@ final class Workspace: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListene
         }
         phone.reset()
         incident = nil
-        publish(.stopped(error?.localizedDescription))
+        if let error = error as? VZError, error.code == .virtualMachineLimitExceeded {
+            publish(.stopped(WorkspaceNotice.limitExceeded))
+        } else {
+            publish(.stopped(error?.localizedDescription))
+        }
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {

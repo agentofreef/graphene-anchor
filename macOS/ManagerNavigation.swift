@@ -78,8 +78,8 @@ enum WorkspaceCreation: Equatable {
         case .create: return nil
         case .running(let limited):
             let shutdown = "工作区仍在运行。请回到桌面保存工作，在虚拟机内正常关机后再新建。"
-            return limited ? shutdown + "限时后台验证期间，还需在原手机上切回前台验证。" : shutdown
-        case .limited: return "限时后台验证期间无法新建工作区。请解锁原手机，点「切回前台验证」。"
+            return limited ? shutdown + "限时后台验证期间，还需在原手机上点「切回在线授权」。" : shutdown
+        case .limited: return "限时后台验证期间无法新建工作区。请解锁原手机，点「切回在线授权」。"
         case .verifyPhone: return "无法确认原手机的在线验证。请解锁原手机并重新验证。"
         case .backup: return "正在处理加密备份，请等操作结束后再新建工作区。"
         case .busy: return "工作区管理器正忙，请完成当前操作后再新建工作区。"

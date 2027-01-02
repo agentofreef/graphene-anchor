@@ -1,8 +1,19 @@
 package local.grapheneanchor.phone
 
+import java.io.EOFException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeoutException
+
+// Checked before publishing a prompt. Creation cannot overlap another disk;
+// otherwise two distinct disks can each have their own pending or live OPEN.
+internal fun PhoneProtocol.checkDiskAdmission(disks: List<PhoneProtocol>) {
+    require(permission.volumeFormat != null && disks.size < 2)
+    for (other in disks) {
+        require(permission.opensVolume && other.permission.opensVolume)
+        require(samePeers(other) && !workspaceId.contentEquals(other.workspaceId))
+    }
+}
 
 // Owned by exactly one OPEN session. Access, including the liveness callback, is
 // serialized by ApprovalServer. An old request can never migrate to a reopened disk.
@@ -25,6 +36,17 @@ internal class GuestVolume(
         require(manifest.matches(opening))
         checkLive()
         require(used.add(manifest.nonce))
+    }
+
+    // A Mac vault request belongs to its login. A guest request instead binds
+    // the exact OPEN header above and always retires with its own disk.
+    fun keepsVaultOnClose(disks: List<GuestVolume>, foreground: Boolean, failure: Throwable?): Boolean {
+        if (!foreground || (failure != null && failure !is EOFException)) return false
+        return disks.any { other ->
+            other !== this && other.presence === presence && other.link === link &&
+                !other.opening.workspaceId.contentEquals(opening.workspaceId) &&
+                runCatching { other.checkLive() }.isSuccess
+        }
     }
 
     fun checkLive() = check(link?.live != false && ready())

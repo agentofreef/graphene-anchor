@@ -10,8 +10,7 @@ final class SessionSnapshot {
         case closed
     }
 
-    private static let gibibyte: UInt64 = 1 << 30
-    private static let insufficient = LabError("没有足够的可用内存保存本次快照。请释放内存，或在设置中选择「立即停机」。")
+    private static let insufficient = LabError("快照临时卷可用空间不足，无法保存或恢复快照。")
     private static let invalid = LabError("无法确认本次会话的内存快照，不能恢复。")
     private let volume: PlatformRAMDirectory
     private let memorySize: UInt64
@@ -21,37 +20,21 @@ final class SessionSnapshot {
 
     static func requiredCapacity(for memorySize: UInt64) throws -> UInt64 {
         guard memorySize > 0, memorySize <= MachineStore.guestMemorySize,
-              memorySize.isMultiple(of: UInt64(getpagesize())) else { throw Self.insufficient }
+              memorySize.isMultiple(of: UInt64(getpagesize())) else { throw LabError("虚拟机内存配置无效。") }
         return SnapshotBudget.capacity(for: memorySize)
     }
 
     init(memorySize: UInt64) throws {
         self.memorySize = memorySize
         capacity = try Self.requiredCapacity(for: memorySize)
-        guard ProcessInfo.processInfo.physicalMemory >= SnapshotBudget.minimumPhysical(for: memorySize),
-              try Self.availableMemory() >= SnapshotBudget.minimumAvailable(for: memorySize) else { throw Self.insufficient }
+        // Prepare the empty volume before the bounded freeze operation. Its file
+        // capacity does not set a minimum amount of free RAM on the host.
         volume = try PlatformRAMDirectory(snapshotCapacity: capacity)
     }
 
     deinit {
         if case .closed = state { return }
         try? close()
-    }
-
-    private static func availableMemory() throws -> UInt64 {
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
-        var statistics = vm_statistics64()
-        let words = MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride
-        var count = mach_msg_type_number_t(words)
-        let result = withUnsafeMutablePointer(to: &statistics) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: words) { buffer in
-                host_statistics64(host, HOST_VM_INFO64, buffer, &count)
-            }
-        }
-        guard result == KERN_SUCCESS, count > 0 else { throw insufficient }
-        let reclaimable = min(statistics.inactive_count, statistics.external_page_count)
-        return (UInt64(statistics.free_count) + UInt64(reclaimable)) * UInt64(getpagesize())
     }
 
     private func requireMissing(_ name: String) throws {
@@ -65,9 +48,8 @@ final class SessionSnapshot {
             guard case .empty = state else { throw Self.invalid }
             try volume.verify()
             var filesystem = statfs()
-            guard try Self.availableMemory() >= capacity + 4 * Self.gibibyte,
-                  fstatfs(volume.descriptor, &filesystem) == 0, filesystem.f_bsize > 0,
-                  filesystem.f_bavail > memorySize / UInt64(filesystem.f_bsize) else { throw Self.insufficient }
+            guard fstatfs(volume.descriptor, &filesystem) == 0, filesystem.f_bsize > 0 else { throw Self.invalid }
+            guard filesystem.f_bavail > memorySize / UInt64(filesystem.f_bsize) else { throw Self.insufficient }
             let name = UUID().uuidString + ".vzvmsave"
             try requireMissing(name)
             state = .saving(name)

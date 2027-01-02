@@ -29,24 +29,37 @@ private final class DiskReply<Value> {
 }
 
 final class PhoneCryptoClient {
+    private static let slots = CryptoPeer.Slots()
     private let connection: NSXPCConnection
     private let lost: () -> Void
     private let lock = NSLock()
     private var closed = false
     var available: Bool { lock.withLock { !closed } }
+    // Diagnostic only. The peer check is the signing requirement, never a PID.
+    var servicePID: pid_t { connection.processIdentifier }
 
     init(lost: @escaping () -> Void) throws {
         self.lost = lost
         let app = Bundle.main.bundleURL
-        let service = app.appending(path: "Contents/XPCServices/GrapheneAnchorCrypto.xpc", directoryHint: .isDirectory)
         guard app.pathExtension == "app" else { throw PhoneError.binding }
         _ = try CryptoPeer.requirement(at: app, allowed: CryptoPeer.hosts)
-        let requirement = try CryptoPeer.requirement(at: service, allowed: [CryptoPeer.service])
-        connection = NSXPCConnection(serviceName: CryptoPeer.service)
+        let reservation = try Self.slots.reserve()
+        let slot = reservation.slot
+        let service = app.appending(path: "Contents/XPCServices/\(slot.bundleName).xpc", directoryHint: .isDirectory)
+        let requirement: String
+        do { requirement = try CryptoPeer.requirement(at: service, allowed: [slot.rawValue]) }
+        catch {
+            Self.slots.release(reservation)
+            throw error
+        }
+        connection = NSXPCConnection(serviceName: slot.rawValue)
         connection.remoteObjectInterface = NSXPCInterface(with: CryptoDiskRPC.self)
         connection.setCodeSigningRequirement(requirement)
         connection.interruptionHandler = { [weak self] in self?.invalidate() }
-        connection.invalidationHandler = { [weak self] in self?.invalidate() }
+        connection.invalidationHandler = { [weak self] in
+            Self.slots.release(reservation)
+            self?.invalidate()
+        }
         connection.resume()
     }
 

@@ -84,11 +84,39 @@ enum AuthorizationDiagnostics {
         try mustReject("超过 1 秒的正确答复", &late, lateReply)
         var stalled = try proof()
         guard (try? stalled.issue(at: .now - .seconds(1))) == nil else { throw PhoneError.order }
+        try checkCryptoServices()
         try checkContinuation(pin: pin, identity: identity, signer: signer)
         try checkEpoch()
         try checkInbox()
         try BlockBridge.checkInterruptedWrite()
         print("通过：证书固定、有效答复、调度迟到、休眠和关联撤权、分段收包、磁盘半包中断。")
+    }
+
+    private static func checkCryptoServices() throws {
+        let first = try PhoneCryptoClient(lost: {})
+        let second = try PhoneCryptoClient(lost: {})
+        defer { first.invalidate(); second.invalidate() }
+        let ticket = try first.ticket()
+        let other = try second.ticket()
+        guard ticket != other, first.servicePID > 0, second.servicePID > 0, first.servicePID != second.servicePID,
+              (try? PhoneCryptoClient(lost: {})) == nil else {
+            throw LabError("两个系统盘未使用独立且限量的 XPC 服务。")
+        }
+        guard (try? first.ticket()) == nil else { throw LabError("同一 XPC 连接重复签发了会话标识。") }
+        first.invalidate()
+        let timeout = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < timeout {
+            let replacement: PhoneCryptoClient
+            do { replacement = try PhoneCryptoClient(lost: {}) }
+            catch PhoneError.order { Thread.sleep(forTimeInterval: 0.01); continue }
+            defer { replacement.invalidate() }
+            let renewed = try replacement.ticket()
+            guard second.available, replacement.servicePID > 0, replacement.servicePID != second.servicePID,
+                  renewed != ticket, renewed != other else { throw LabError("XPC 重连未隔离旧会话。") }
+            print("通过：两个已签名 XPC 分进程签发独立凭证，拒绝第三个连接，单路重连不影响另一路。")
+            return
+        }
+        throw LabError("XPC 会话结束后未能重新连接。")
     }
 
     private static func checkWorkspaceOperations() throws {
@@ -193,14 +221,6 @@ enum AuthorizationDiagnostics {
               (try? PhoneProof(witnessing: local.header, pin: pin, clientKey: MacIdentity.temporary().publicKey)) == nil else {
             throw LabError("独立验签未能拒绝过期、错会话、错格式或错设备。")
         }
-        let service = try PhoneCryptoClient(lost: {})
-        let ticket = try service.ticket()
-        guard (try? service.ticket()) == nil else { throw LabError("同一 XPC 连接重复签发了会话标识。") }
-        service.invalidate()
-        let otherService = try PhoneCryptoClient(lost: {})
-        let replacement = try otherService.ticket()
-        guard replacement != ticket else { throw LabError("XPC 重连复用了旧会话标识。") }
-        otherService.invalidate()
         let elapsed = ContinuousClock.now - witnessStart
         if elapsed < .seconds(2) { Thread.sleep(forTimeInterval: (.seconds(2) - elapsed) / .seconds(1)) }
         let requestForWitness = try local.issue(at: witnessStart + .seconds(2))
@@ -339,12 +359,13 @@ enum AuthorizationDiagnostics {
         let last = try limited.issue(at: .now)
         let lateRenewal = try delegated(last, grant(2, 10_000))
         let power = PhonePower.shared
+        let lease = PhonePower.WorkspaceLease()
         guard let epoch = power.currentEpoch, power.bindPresence(epoch, until: limited.responseDeadline(for: scheduled)),
-              power.bindWorkspace(epoch, until: scheduled) else { throw PhoneError.order }
+              power.bindWorkspace(epoch, lease: lease, until: scheduled) else { throw PhoneError.order }
         Thread.sleep(forTimeInterval: 0.16)
         try reject(limited, lateRenewal, "原时限后续时")
         guard (try? idle.issue(at: .now)) == nil, !power.accepts(epoch),
-              !power.bindPresence(epoch, until: scheduled), !power.bindWorkspace(epoch, until: scheduled) else {
+              !power.bindPresence(epoch, until: scheduled), !power.bindWorkspace(epoch, lease: lease, until: scheduled) else {
             throw PhoneError.order
         }
         power.revoke(ifCurrent: epoch)
@@ -694,7 +715,7 @@ enum AuthorizationDiagnostics {
         let power = PhonePower.shared
         let device = PhoneAuthorization()
         let files = PhoneAuthorization()
-        guard let epoch = power.join(device), power.bindWorkspace(epoch, until: .now + .seconds(3)),
+        guard let epoch = power.join(device), power.bindWorkspace(epoch, lease: .init(), until: .now + .seconds(3)),
               power.join(files, requiring: epoch) == epoch else { throw PhoneError.order }
         power.revoke(ifCurrent: epoch)
         var published = false
@@ -703,16 +724,17 @@ enum AuthorizationDiagnostics {
         guard !power.accepts(epoch), power.join(files, requiring: epoch) == nil,
               let newer = power.join(device), newer != epoch else { throw PhoneError.order }
         power.revoke(ifCurrent: epoch)
-        guard power.accepts(newer), power.bindWorkspace(newer, until: .now + .milliseconds(20)) else { throw PhoneError.order }
+        let lease = PhonePower.WorkspaceLease()
+        guard power.accepts(newer), power.bindWorkspace(newer, lease: lease, until: .now + .milliseconds(20)) else { throw PhoneError.order }
         Thread.sleep(forTimeInterval: 0.03)
         guard !power.accepts(newer), power.join(files) == nil,
-              !power.bindWorkspace(newer, until: .now + .seconds(1)) else { throw PhoneError.order }
+              !power.bindWorkspace(newer, lease: lease, until: .now + .seconds(1)) else { throw PhoneError.order }
         power.revoke(sleeping: true)
         guard power.join(files) == nil else { throw PhoneError.order }
         power.revoke(sleeping: false)
         guard !power.accepts(newer), let fresh = power.join(device),
               power.bindPresence(fresh, until: .now + .milliseconds(20)),
-              power.bindWorkspace(fresh, until: .now + .seconds(3)) else { throw PhoneError.order }
+              power.bindWorkspace(fresh, lease: .init(), until: .now + .seconds(3)) else { throw PhoneError.order }
         Thread.sleep(forTimeInterval: 0.03)
         guard !power.accepts(fresh), !power.bindPresence(fresh, until: .now + .seconds(1)) else { throw PhoneError.order }
         power.revoke(ifCurrent: fresh)

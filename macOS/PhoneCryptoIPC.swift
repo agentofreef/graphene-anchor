@@ -15,7 +15,43 @@ protocol CryptoDiskRPC {
 }
 
 enum CryptoPeer {
-    static let service = "local.grapheneanchor.crypto"
+    enum Slot: String, CaseIterable, Sendable {
+        case primary = "local.grapheneanchor.crypto"
+        case secondary = "local.grapheneanchor.crypto2"
+
+        var bundleName: String { self == .primary ? "GrapheneAnchorCrypto" : "GrapheneAnchorCrypto2" }
+        var hashKey: String { bundleName + "Hash" }
+    }
+
+    // The host reserves one signed service per disk. Each service independently
+    // enforces a single active key channel until all of its work is retired.
+    final class Slots: @unchecked Sendable {
+        struct Reservation: Sendable {
+            let slot: Slot
+            fileprivate let id = UUID()
+        }
+        private let lock = NSLock()
+        private let allowed: [Slot]
+        private var busy: [Slot: UUID] = [:]
+
+        init(allowed: [Slot] = Slot.allCases) { self.allowed = allowed }
+
+        func reserve() throws -> Reservation {
+            try lock.withLock {
+                guard let slot = allowed.first(where: { busy[$0] == nil }) else { throw PhoneError.order }
+                let reservation = Reservation(slot: slot)
+                busy[slot] = reservation.id
+                return reservation
+            }
+        }
+
+        func release(_ reservation: Reservation) {
+            lock.withLock {
+                if busy[reservation.slot] == reservation.id { busy[reservation.slot] = nil }
+            }
+        }
+    }
+
     static let hosts = ["local.grapheneanchor.GrapheneAnchorLab", "local.grapheneanchor.InstallLab"]
 
     static func signature(at bundle: URL, allowed: [String]) throws -> (identifier: String, hash: String) {
@@ -31,7 +67,8 @@ enum CryptoPeer {
               let hash = fields[kSecCodeInfoUnique as String] as? Data, hash.count == 20,
               let grants = fields[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
               grants["com.apple.security.get-task-allow"] == nil else { throw PhoneError.binding }
-        if identifier == service {
+        if let service = Slot(rawValue: identifier) {
+            guard bundle.lastPathComponent == service.bundleName + ".xpc" else { throw PhoneError.binding }
             guard grants["com.apple.security.app-sandbox"] as? Bool == true,
                   grants["com.apple.security.network.client"] as? Bool == true,
                   grants.count == 2 else { throw PhoneError.binding }
@@ -41,8 +78,8 @@ enum CryptoPeer {
 
     static func requirement(at bundle: URL, allowed: [String]) throws -> String {
         let code = try signature(at: bundle, allowed: allowed)
-        if code.identifier == service {
-            guard Bundle.main.object(forInfoDictionaryKey: "GrapheneAnchorCryptoHash") as? String == code.hash else {
+        if let service = Slot(rawValue: code.identifier) {
+            guard Bundle.main.object(forInfoDictionaryKey: service.hashKey) as? String == code.hash else {
                 throw PhoneError.binding
             }
         }

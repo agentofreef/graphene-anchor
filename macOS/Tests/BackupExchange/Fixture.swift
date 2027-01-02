@@ -42,7 +42,7 @@ private final class BackupExchange {
               directory.st_mode & (S_IFMT | 0o7777) == S_IFDIR | 0o700,
               try FileManager.default.contentsOfDirectory(atPath: path).isEmpty else { throw PhoneError.order }
         mode = CommandLine.arguments[2]
-        guard ["roundtrip", "deny", "timeout", "tamper", "cancel"].contains(mode) else { throw PhoneError.order }
+        guard ["roundtrip", "deny", "timeout", "tamper", "cancel", "parallel"].contains(mode) else { throw PhoneError.order }
         root = url
         self.epoch = epoch
         pin = try PhonePin(FileHandle.standardInput.readDataToEndOfFile())
@@ -80,10 +80,10 @@ private final class BackupExchange {
         }
     }
 
-    private func create() async throws -> MachineRecord {
-        let settings = try MachineSettings(name: "Disposable backup source", sharedNetwork: false,
+    private func create(name: String, sample: Data, defaultOnly: Bool = true) async throws -> MachineRecord {
+        let settings = try MachineSettings(name: name, sharedNetwork: false,
                                            clock: .twentyFour, freezePolicy: .snapshot).newPhoneVolume(for: pin)
-        let proposed = try source.installationTarget(settings, defaultOnly: true)
+        let proposed = try source.installationTarget(settings, defaultOnly: defaultOnly)
         guard let volume = settings.phoneVolumeID else { throw PhoneError.order }
         let create = PhoneAuthorization()
         defer { create.queue.sync { create.reset() } }
@@ -98,6 +98,82 @@ private final class BackupExchange {
         try storage.finalizeInstallation()
         try source.publish(proposed, from: staging, pendingFirstBoot: false, link: link)
         return try source.restoredRecord(at: proposed.folder)
+    }
+
+    private func open(_ record: MachineRecord, with phone: PhoneAuthorization) async throws -> (PhoneBlockLink, PhoneStorage) {
+        guard let volume = record.settings.phoneVolumeID else { throw PhoneError.order }
+        try await connect(phone, .openSession, volume)
+        let link = try phone.diskLink(for: volume)
+        try ColdVolume.invalidate(record)
+        let image = try PhoneStorage(folder: record.folder, link: link, creating: false)
+        image.beginRuntime()
+        try phone.workspaceRunning(volume: volume, epoch: epoch)
+        return (link, image)
+    }
+
+    private func parallel(_ first: MachineRecord) async throws {
+        let other = Data(repeating: 0x42, count: sample.count)
+        let second = try await create(name: "Disposable parallel B", sample: other, defaultOnly: false)
+        guard first.settings.phoneVolumeID != second.settings.phoneVolumeID else { throw PhoneError.order }
+        try await Task.sleep(for: .seconds(1.6))
+
+        let a = PhoneAuthorization(), b = PhoneAuthorization()
+        defer {
+            a.queue.sync { a.reset() }
+            b.queue.sync { b.reset() }
+        }
+        let updatedA = Data(repeating: 0x61, count: sample.count)
+        let updatedB = Data(repeating: 0x62, count: sample.count)
+        let survivor: (link: PhoneBlockLink, image: PhoneStorage)
+        // Approve in UI order. Both connections and file locks must coexist.
+        do {
+            let (link, image) = try await open(first, with: a)
+            survivor = try await open(second, with: b)
+            let pidA = try link.localDisk { $0.servicePID }
+            let pidB = try survivor.link.localDisk { $0.servicePID }
+            guard pidA > 0, pidB > 0, pidA != pidB,
+                  try image.read(offset: 0, length: sample.count) == sample,
+                  try survivor.image.read(offset: 0, length: other.count) == other else {
+                throw LabError("Expected two independent GA05 sessions")
+            }
+            try image.write(offset: 0, data: updatedA)
+            try image.flush()
+            guard try image.read(offset: 0, length: updatedA.count) == updatedA,
+                  try survivor.image.read(offset: 0, length: other.count) == other else {
+                throw LabError("Cross-volume write")
+            }
+            log("PASS parallel GA05 approvals, separate XPC processes and isolated writes")
+            try ColdVolume.markPersisted(source.stoppedRecord(after: first), identity: mac,
+                                         expected: image.shutdownStamp())
+            a.queue.sync { a.finishVerifiedWorkspace() }
+            guard !link.live, !a.queue.sync(execute: { a.isValid }) else { throw PhoneError.order }
+        }
+
+        // Outlive the last pre-shutdown proof, then use the surviving disk.
+        try await Task.sleep(for: PhoneTiming.period + PhoneTiming.responseLimit)
+        guard PhonePower.shared.accepts(epoch), presence.queue.sync(execute: { presence.isValid }),
+              b.queue.sync(execute: { b.isValid }), survivor.link.live else {
+            throw LabError("Closing A ended B or the login")
+        }
+        try survivor.image.write(offset: 0, data: updatedB)
+        try survivor.image.flush()
+        guard try survivor.image.read(offset: 0, length: updatedB.count) == updatedB else { throw PhoneError.order }
+        log("PASS verified shutdown of A preserved the login and B through renewal")
+
+        let (link, reopened) = try await open(first, with: a)
+        guard try reopened.read(offset: 0, length: updatedA.count) == updatedA,
+              try survivor.image.read(offset: 0, length: updatedB.count) == updatedB else {
+            throw LabError("Reopened disk contents did not match")
+        }
+        PhonePower.shared.revoke(ifCurrent: epoch)
+        guard !PhonePower.shared.accepts(epoch), !presence.queue.sync(execute: { presence.isValid }),
+              !a.queue.sync(execute: { a.isValid }), !b.queue.sync(execute: { b.isValid }),
+              !link.live, !survivor.link.live,
+              (try? reopened.read(offset: 0, length: 1)) == nil,
+              (try? survivor.image.read(offset: 0, length: 1)) == nil else {
+            throw LabError("Global revocation left an active disk")
+        }
+        log("PASS independent reopen of A and global revocation of both disks")
     }
 
     private func perform(_ action: BackupJob.Action, store: MachineStore, archive: URL,
@@ -135,8 +211,9 @@ private final class BackupExchange {
         try await connect(presence, .presence, PhoneProof.randomBytes())
         try presence.monitorBinding(source)
         try presence.libraryReady(epoch: epoch)
-        let installed = try await create()
+        let installed = try await create(name: "Disposable backup source", sample: sample)
         try await Task.sleep(for: .seconds(1.6))
+        if mode == "parallel" { return try await parallel(installed) }
         // A finalized disposable disk stands in for a stopped VM.
         try ColdVolume.mark(installed, identity: mac)
         let archive = root.appending(path: "Integration.gabackup", directoryHint: .notDirectory)

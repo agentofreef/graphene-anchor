@@ -40,6 +40,14 @@ struct WorkspaceBar: View {
                 .accessibilityValue(desktop.guestFocusEnabled ? "已开启" : "已关闭")
                 .help(desktop.guestFocusEnabled ? "隐藏悬浮按键并恢复 Mac 快捷键" : "显示悬浮按键，切换桌面或打开调度中心")
 
+                if let other = desktop.companion {
+                    Button(action: desktop.switchGuest) {
+                        Image(systemName: "arrow.left.arrow.right").frame(width: 24, height: 26)
+                    }
+                    .disabled(!desktop.canSwitchGuest)
+                    .help("切换到「\(other.settings.name)」")
+                    .accessibilityLabel("切换到\(other.settings.name)")
+                }
                 if !compact, let title = desktop.runtime?.settings.name {
                     Divider().frame(height: 22)
                     Text(verbatim: title).font(.headline).lineLimit(1).truncationMode(.middle)
@@ -52,18 +60,20 @@ struct WorkspaceBar: View {
                                    disconnected: desktop.networkError != nil, compact: compact, wide: width >= 1090)
                 Spacer(minLength: 0)
                 if let verification = desktop.workspaceVerification {
-                    VerificationStatus(read: verification, compact: compact, volumeActive: true).fixedSize()
+                    VerificationStatus(read: verification, compact: compact, volumeActive: true, parallel: desktop.multipleGuests).fixedSize()
                 }
                 if let access = desktop.access {
                     WorkspaceAccessButton(access: access).fixedSize()
                 }
-                Button(action: desktop.endSession) {
-                    Label(compact ? (desktop.disconnectTitle == "冻结并保存" ? "冻结" : "停机") : desktop.disconnectTitle,
-                          systemImage: desktop.disconnectTitle == "冻结并保存" ? "pause.circle" : "power")
-                        .labelStyle(.titleAndIcon)
+                if !desktop.multipleGuests {
+                    Button(action: desktop.endSession) {
+                        Label(compact ? (desktop.disconnectTitle == "冻结并保存" ? "冻结" : "停机") : desktop.disconnectTitle,
+                              systemImage: desktop.disconnectTitle == "冻结并保存" ? "pause.circle" : "power")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help(desktop.disconnectTitle)
+                    .disabled(!desktop.canEndSession).fixedSize()
                 }
-                .help(desktop.disconnectTitle)
-                .disabled(!desktop.canEndSession).fixedSize()
                 Divider().frame(height: 22)
                 Button(action: desktop.lockApplication) {
                     Image(systemName: "lock.fill").frame(width: 24, height: 26)
@@ -211,6 +221,7 @@ struct VerificationStatus: View {
     let read: () async -> PhoneVerificationStatus?
     var compact = false
     var volumeActive = false
+    var parallel = false
     @State private var status: PhoneVerificationStatus?
     @State private var start = Date.now
 
@@ -235,7 +246,8 @@ struct VerificationStatus: View {
                                     .monospacedDigit().fontWeight(warn ? .semibold : .regular)
                             }
                             if warn || volumeActive {
-                                Text(warn ? (compact ? "请在手机续时" : "请在手机上点「重新计时」") : "整卷仍可读写")
+                                Text(warn ? (compact ? "请在手机续时" : "请在手机上点「重新计时」") :
+                                         parallel ? "单机关机前请切回在线授权" : "整卷仍可读写")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(warn ? Color.orange : Color.secondary)
                                     .fixedSize(horizontal: true, vertical: true)

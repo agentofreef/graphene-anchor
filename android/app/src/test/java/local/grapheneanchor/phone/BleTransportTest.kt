@@ -214,6 +214,41 @@ class BleTransportTest {
         }
     }
 
+    @Test fun eitherDiskCanCloseWhileItsSiblingAndLoginStayConnected() {
+        for (retiring in listOf(2, 4)) {
+            val links = LinkedBlockingQueue<BleConnection>()
+            BleBridges({ now }) { link, data, socket ->
+                links.add(link)
+                delivered.add(data to socket)
+            }.use { bridges ->
+                val opens = frame(1, 1) + frame(2, 1) + frame(3, 2) + frame(4, 1) + frame(5, 2)
+                bridges.connect(preface + opens).use { wire ->
+                    val sockets = (1..5).associateWith { receive(it == 3 || it == 5) }
+                    try {
+                        val link = links.remove()
+                        repeat(4) { assertTrue(link === links.remove()) }
+                        val remaining = if (retiring == 2) 4 else 2
+                        val value = byteArrayOf(9)
+                        wire.getOutputStream().write(frame(retiring, 4) + frame(retiring + 1, 4) +
+                            frame(1, 3, value) + frame(remaining, 3, value) + frame(remaining + 1, 3, value))
+                        for (id in listOf(1, remaining, remaining + 1)) {
+                            sockets.getValue(id).expect(value)
+                            assertTrue(link.permits(sockets.getValue(id)))
+                        }
+                        for (id in retiring..retiring + 1) {
+                            sockets.getValue(id).expectEnd()
+                            assertFalse(link.permits(sockets.getValue(id)))
+                        }
+                        link.invalidate()
+                        assertTrue(sockets.values.none(link::permits))
+                    } finally {
+                        sockets.values.forEach { it.close() }
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun phoneCanLockTheWholeChannelWithoutClosingAReplacement() {
         val links = LinkedBlockingQueue<BleConnection>()
         val disconnected = LinkedBlockingQueue<BleConnection>()

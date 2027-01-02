@@ -102,6 +102,16 @@ private struct Tests {
         let legacyConfig = try VolumeBackupPlan.Config.parse(legacy)
         try require(legacyConfig.settings.cores == 8 && legacyConfig.settings.ramGiB == 16 &&
                     legacyConfig.settings.setup == nil && legacyConfig.settings.loginName == "lab")
+        for size in MachineStore.memoryOptions {
+            for policy in [FreezePolicy.stop, .snapshot] {
+                var configured = legacySettings
+                configured.memoryGiB = size
+                configured.freezePolicy = policy
+                try configured.validateResources()
+                try require(configured.memoryBytes == UInt64(size) << 30)
+            }
+        }
+        print("PASS configured guest RAM is independent of freeze policy")
         var updated = legacySettings
         updated.setup = WorkspaceSetup()
         updated.cpuCount = 6

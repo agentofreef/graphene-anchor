@@ -9,6 +9,8 @@ struct LabError: LocalizedError {
 
 private final class DiskSession: NSObject, CryptoDiskRPC {
     private weak var connection: NSXPCConnection?
+    private let slots: CryptoPeer.Slots
+    private var reservation: CryptoPeer.Slots.Reservation?
     private let state = NSLock()
     private let worker = DispatchQueue(label: "lab.crypto.disk", qos: .userInitiated)
     private var channel: KeyChannel?
@@ -22,14 +24,16 @@ private final class DiskSession: NSObject, CryptoDiskRPC {
     private var diskEngine: Disk?
     private var finalized = false
 
-    init(_ connection: NSXPCConnection) {
+    init(_ connection: NSXPCConnection, slots: CryptoPeer.Slots) {
         self.connection = connection
+        self.slots = slots
     }
 
     func close() {
         let active = state.withLock { () -> KeyChannel? in
             guard !closed else { return nil }
             closed = true
+            if channel == nil, let reservation { slots.release(reservation) }
             defer { channel = nil }
             return channel
         }
@@ -43,7 +47,9 @@ private final class DiskSession: NSObject, CryptoDiskRPC {
         }
         worker.async { [self] in
             diskEngine = nil
+            // The GA05 process must die before a new key can occupy this service.
             if retiring { _exit(0) }
+            if let reservation { slots.release(reservation) }
         }
     }
 
@@ -61,7 +67,11 @@ private final class DiskSession: NSObject, CryptoDiskRPC {
 
     func ticket(reply: @escaping (Data?) -> Void) {
         let id = state.withLock { () -> Data? in
-            guard !closed, ticketID == nil, channel == nil else { return nil }
+            // A reconnect to a retiring process must fail before requesting
+            // any phone approval, even if the old client already invalidated.
+            guard !closed, reservation == nil, ticketID == nil, channel == nil,
+                  let slot = try? slots.reserve() else { return nil }
+            reservation = slot
             ticketID = try? PhoneProof.randomBytes()
             return ticketID
         }
@@ -91,7 +101,7 @@ private final class DiskSession: NSObject, CryptoDiskRPC {
                   proof.count <= PhoneProof.maximumResponse else { throw PhoneError.binding }
             let peer = try PhonePin(ipc: pin, address: address)
             let link = try state.withLock { () throws -> KeyChannel in
-                guard !closed, channel == nil, let ticketID,
+                guard !closed, channel == nil, reservation != nil, let ticketID,
                       header[69..<101].elementsEqual(ticketID) else { throw PhoneError.order }
                 self.ticketID = nil
                 let link = try KeyChannel(pin: peer, clientKey: client, header: header,
@@ -200,8 +210,12 @@ private final class DiskSession: NSObject, CryptoDiskRPC {
 @main
 private final class CryptoService: NSObject, NSXPCListenerDelegate {
     private let serviceHash: String
+    private let slot: CryptoPeer.Slot
+    private let slots: CryptoPeer.Slots
 
-    private init(serviceHash: String) {
+    private init(slot: CryptoPeer.Slot, serviceHash: String) {
+        self.slot = slot
+        slots = CryptoPeer.Slots(allowed: [slot])
         self.serviceHash = serviceHash
         super.init()
     }
@@ -210,12 +224,12 @@ private final class CryptoService: NSObject, NSXPCListenerDelegate {
         do {
             try PhoneMemory.prepare()
             let bundle = Bundle.main.bundleURL
-            guard Bundle.main.bundleIdentifier == CryptoPeer.service,
+            guard let identifier = Bundle.main.bundleIdentifier, let slot = CryptoPeer.Slot(rawValue: identifier),
                   bundle.deletingLastPathComponent().lastPathComponent == "XPCServices" else {
                 throw PhoneError.binding
             }
-            let signed = try CryptoPeer.signature(at: bundle, allowed: [CryptoPeer.service])
-            let service = CryptoService(serviceHash: signed.hash)
+            let signed = try CryptoPeer.signature(at: bundle, allowed: [slot.rawValue])
+            let service = CryptoService(slot: slot, serviceHash: signed.hash)
             let listener = NSXPCListener.service()
             listener.delegate = service
             withExtendedLifetime(service) { listener.resume() }
@@ -227,11 +241,11 @@ private final class CryptoService: NSObject, NSXPCListenerDelegate {
         connection.setCodeSigningRequirement("""
         (identifier "local.grapheneanchor.GrapheneAnchorLab" or identifier "local.grapheneanchor.InstallLab") \
         and info[GrapheneAnchorLabBuilder] = "macOS/lab" and entitlement[com.apple.security.virtualization] exists \
-        and info[GrapheneAnchorCryptoHash] = "\(serviceHash)" \
+        and info[\(slot.hashKey)] = "\(serviceHash)" \
         and !entitlement["com.apple.security.get-task-allow"] exists \
         and !entitlement["com.apple.security.cs.disable-library-validation"] exists
         """)
-        let session = DiskSession(connection)
+        let session = DiskSession(connection, slots: slots)
         connection.exportedInterface = NSXPCInterface(with: CryptoDiskRPC.self)
         connection.exportedObject = session
         connection.invalidationHandler = { session.close() }

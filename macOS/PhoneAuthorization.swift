@@ -13,6 +13,11 @@ protocol RuntimeAuthorization: AnyObject {
     func arm(onLoss: @escaping AuthorizationLoss) -> Bool
     func revoke()
     func reset()
+    func finishVerifiedWorkspace()
+}
+
+extension RuntimeAuthorization {
+    func finishVerifiedWorkspace() { reset() }
 }
 
 final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
@@ -214,6 +219,16 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         if session?.pendingProtectedApproval == true { return revoke() }
         session?.close()
+    }
+
+    // Only after the guest stopped normally and the disk confirmed persistence.
+    // A limited background grant is bound to the entire original group.
+    func finishVerifiedWorkspace() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let session, session.permission.isOpeningDisk, session.valid, session.allowsNewWork else {
+            return reset()
+        }
+        session.close(verifiedShutdown: true)
     }
 
     func monitorBinding(_ store: MachineStore) throws {
@@ -688,13 +703,14 @@ private final class PhoneSession {
         }
     }
 
-    func close() {
+    func close(verifiedShutdown: Bool = false) {
         guard stage != .closed else { return }
         stage = .closed
         if permission == .presence && verified > 0 { PhonePower.shared.revoke(ifCurrent: epoch) }
-        if let proof { PhoneContinuationGroup.shared.remove(peer, header: proof.header) }
+        let independent = proof.map { PhoneContinuationGroup.shared.remove(peer, header: $0.header) } == true
         afterProof.removeAll()
-        diskLink?.close()
+        if verifiedShutdown && independent { diskLink?.finishVerifiedWorkspace() }
+        else { diskLink?.close() }
         diskLink = nil
         crypto?.invalidate()
         crypto = nil

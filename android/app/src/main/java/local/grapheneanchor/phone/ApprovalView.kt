@@ -43,6 +43,16 @@ internal fun LoginWait.title(stacked: Boolean = false): String = when {
     else -> "蓝牙已就绪，正在等待这台 Mac"
 }
 
+/** Active approvals only. Revoking an open volume also locks the Mac, cancelling creation does not. */
+internal enum class SessionLock { NONE, HEADER, FOOTER }
+
+internal fun sessionLock(single: Permission?, sessionCount: Int, timed: Boolean) = when {
+    timed || sessionCount < 2 -> SessionLock.NONE
+    single?.opensVolume == true -> SessionLock.NONE
+    single?.createsVolume == true -> SessionLock.FOOTER
+    else -> SessionLock.HEADER
+}
+
 internal class ApprovalView(
     private val context: Context,
     private val loginTarget: (String?) -> Unit,
@@ -80,6 +90,7 @@ internal class ApprovalView(
         val sessions = screens.filter { it.request != null }
         val approvals = sessions.filter { it.request?.permission != Permission.PRESENCE }
             .sortedWith(compareBy<Screen> { it.startedAt != null }.thenBy { it.request?.guest == null })
+        val lockPlacement = sessionLock(approvals.singleOrNull()?.request?.permission, sessions.size, backgroundUntil != null)
         val home = if (connection != null && devices.isEmpty()) PhonePage.BIND else PhonePage.DEVICES
         val pairingBlock = when {
             devices.values.any { it != null } -> R.string.revocation_incomplete
@@ -368,6 +379,9 @@ internal class ApprovalView(
         if (!startupPending && state.pin != null && !state.backgroundExpired && state.window == null && state.nameDevice == null && target == null) {
             if (device == null && (state.modal || page == PhonePage.BACKGROUND || page == PhonePage.DEVICES) &&
                 state.eligible != null) showBackground(state, state.eligible)
+            if (state.lockPlacement == SessionLock.FOOTER) {
+                button("断开 Mac 连接", Style.PLAIN, 12) { sessionAction(state, lockAll) }
+            }
         }
         if (scroll == 0) pageScroll.scrollTo(0, 0)
         else pageScroll.post { if (current === state) pageScroll.scrollTo(0, scroll) }
@@ -847,7 +861,7 @@ internal class ApprovalView(
 
     private fun LinearLayout.startupChecks(state: State, checks: StartupChecks) {
         val list = DeviceChecksView(context).apply {
-            startup(checks, notificationsAsked) { action ->
+            startup(checks, notificationsAsked, showDisplaySettings = !startupPending) { action ->
                 if (current === state && isAttachedToWindow && durationWheel == null && dialog == null) {
                     if (action == SetupAction.NOTIFICATIONS) notificationsAsked = true
                     openSetup(action)
@@ -960,6 +974,9 @@ internal class ApprovalView(
         }
         durationPicker(state)
         val ready = state.notificationsEnabled && state.phoneLockReady && !state.backgroundStarting
+        if (until != null && LockScreenNotice.read(context).hidden) {
+            line("锁屏通知已隐藏。结束连接后，可在「后台验证」检查锁屏倒计时设置。", 14, muted, 4)
+        }
         if (until == null && ready && state.approvals.any { it.request?.permission?.volumeFormat != null }) {
             line(context.getString(R.string.background_disk_warning), 14, muted, 4)
         }
@@ -991,7 +1008,7 @@ internal class ApprovalView(
         } else {
             val single = state.approvals.singleOrNull()?.request
             decisionRow {
-                if (single != null) sessionButton(context.getString(R.string.revoke), Style.DESTRUCTIVE, single.cancel)
+                if (single != null) sessionButton(revokeLabel(single), Style.DESTRUCTIVE, single.cancel)
                 if (ready) sessionButton(context.getString(R.string.allow_background), Style.APPROVE) { startBackground(group) }
             }
             if (state.approvals.isEmpty() || state.sessions.size == 1) {
@@ -1157,7 +1174,7 @@ internal class ApprovalView(
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             }
         }
-        if (state.sessions.size > 1 && state.backgroundUntil == null) {
+        if (state.lockPlacement == SessionLock.HEADER) {
             bar.link(context.getString(R.string.lock_all)) { sessionAction(state, lockAll) }
         } else if (state.backgroundUntil != null && state.eligible != null && !state.backgroundStarting && state.notificationsEnabled) {
             bar.link(context.getString(R.string.stop_countdown)) {

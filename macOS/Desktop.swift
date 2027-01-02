@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import Virtualization
 
@@ -79,6 +80,7 @@ private struct Panel: View {
             ZStack {
                 if case .running = desktop.state {
                     Screen(viewport: desktop.viewport)
+                        .id(desktop.sessionID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .onAppear(perform: desktop.focusDesktop)
                 } else {
@@ -171,13 +173,75 @@ struct DesktopTool: Identifiable {
     @objc func lock(_ sender: Any?) { desktop?.lockApplication() }
 }
 
+@MainActor private final class GuestRun {
+    var id = UUID()
+    var navigation = ManagerNavigation<MachineRecord>()
+    var state = LabState.locked
+    var reachedRunning = false
+    var networkError: String?
+    var hardware: GuestHardware?
+    var workspace: Workspace?
+    var phone = PhoneAuthorization()
+    var disk: PhoneDisk?
+    var snapshot: SessionSnapshot?
+    var timeMedia: GuestTimeMedia?
+    var access: WorkspaceAccess?
+    var busyChanges: AnyCancellable?
+    var pendingCleanup: PlatformCleanupFailure?
+    let folderCleanup = WorkspaceFolderCleanup()
+    var resumeFullScreen: UUID?
+    let metrics = GuestMetrics()
+    let display = GuestKeyboardDisplay()
+    lazy var viewport = GuestViewport(display: display)
+    var hasPendingCleanup: Bool { pendingCleanup != nil || (workspace == nil && folderCleanup.pending) }
+    var isolated: Bool {
+        guard snapshot == nil, !hasPendingCleanup, disk == nil else { return false }
+        guard let workspace else { return true }
+        return display.isHidden && display.virtualMachine == nil && workspace.confirmedIsolated
+    }
+
+    init() {
+        display.isHidden = true
+        display.automaticallyReconfiguresDisplay = true
+    }
+}
+
 @main @MainActor
 final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject, NSMenuItemValidation, NSToolbarItemValidation {
-    @Published private(set) var state = LabState.locked { didSet { updateWindow() } }
-    @Published private(set) var networkError: String?
-    @Published private(set) var access: WorkspaceAccess?
-    @Published private var workspaceNotice: WorkspaceNotice?
-    private var reachedRunning = false
+    // One manager and login. Only the selected run can display a guest or receive input.
+    @Published private var slots = GuestSlots(first: GuestRun())
+    private var active: GuestRun { slots.active }
+    private var runs: [GuestRun] { slots.all }
+    private(set) var state: LabState {
+        get { active.state }
+        set { setState(newValue, for: active) }
+    }
+
+    private func setState(_ value: LabState, for run: GuestRun) {
+        objectWillChange.send()
+        run.state = value
+        if run === active { updateWindow() }
+    }
+
+    var networkError: String? { active.networkError }
+    var access: WorkspaceAccess? { active.access }
+    var occupiedRecords: [MachineRecord] { runs.compactMap { $0.navigation.runtime } }
+
+    func isRunning(_ record: MachineRecord) -> Bool {
+        guard let guest = run(for: record), case .running = guest.state else { return false }
+        return true
+    }
+    func access(for record: MachineRecord) -> WorkspaceAccess? { run(for: record)?.access }
+    private func run(for record: MachineRecord) -> GuestRun? {
+        runs.first { $0.navigation.runtime == record }
+    }
+    var multipleGuests: Bool { slots.other != nil }
+    var companion: MachineRecord? { slots.other?.navigation.runtime }
+    private var hasCleanupFailure: Bool {
+        runs.contains { if case .detachFailed = $0.state { return true }; return false }
+    }
+
+    @Published private var workspaceNotices: [URL: WorkspaceNotice] = [:]
     @Published private(set) var lastSaveTime: String?
     private func noticeTarget(for record: MachineRecord) -> WorkspaceNotice.Target? {
         WorkspaceNotice.Target(workspace: record.id, phone: record.settings.phoneFingerprint,
@@ -185,31 +249,37 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     private func report(_ reason: String, phase: WorkspaceNotice.Phase, for record: MachineRecord) {
-        guard let target = noticeTarget(for: record) else { workspaceNotice = nil; return }
+        guard let target = noticeTarget(for: record) else { return }
         let notice = WorkspaceNotice(target: target, phase: phase, reason: reason)
-        workspaceNotice = hasBinding ? notice : notice.afterLock()
+        workspaceNotices[record.id] = hasBinding ? notice : notice.afterLock()
     }
 
     func libraryNotice(for record: MachineRecord) -> String? {
-        guard let workspaceNotice, let matched, matched.fingerprint == record.settings.phoneFingerprint,
-              workspaceNotice.target == noticeTarget(for: record) else { return nil }
-        return workspaceNotice.message
+        guard let notice = workspaceNotices[record.id], let matched,
+              matched.fingerprint == record.settings.phoneFingerprint,
+              notice.target == noticeTarget(for: record) else { return nil }
+        return notice.message
     }
 
     private func restoreNotice(for pin: PhonePin) {
-        guard let notice = workspaceNotice else { return }
-        let record = records.first {
-            $0.settings.phoneFingerprint == pin.fingerprint && noticeTarget(for: $0) == notice.target
+        var restored: [URL: WorkspaceNotice] = [:]
+        for record in records where record.settings.phoneFingerprint == pin.fingerprint {
+            restored[record.id] = workspaceNotices[record.id]?.afterLogin(matching: noticeTarget(for: record))
         }
-        workspaceNotice = notice.afterLogin(matching: record.flatMap(noticeTarget))
-        if workspaceNotice != nil { navigation.select(record?.id) }
+        workspaceNotices = restored
+        if let first = records.first(where: { restored[$0.id] != nil }) { navigation.select(first.id) }
     }
 
     @Published private(set) var approvalCode: String?
     @Published private(set) var records: [MachineRecord] = []
     @Published private(set) var hasUnidentifiedWorkspaces = false
-    @Published private var navigation = ManagerNavigation<MachineRecord>() {
-        didSet { updateWindow() }
+    private var navigation: ManagerNavigation<MachineRecord> {
+        get { active.navigation }
+        set {
+            objectWillChange.send()
+            active.navigation = newValue
+            updateWindow()
+        }
     }
     var selection: URL? { navigation.selection }
     var runtime: MachineRecord? { navigation.runtime }
@@ -260,31 +330,32 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     @Published private var matched: PhonePin?
     private let presence = PhoneAuthorization()
     private var bindingID = UUID()
-    fileprivate let display = GuestKeyboardDisplay()
-    fileprivate lazy var viewport = GuestViewport(display: display)
-    let metrics = GuestMetrics()
+    fileprivate var display: GuestKeyboardDisplay { active.display }
+    fileprivate var viewport: GuestViewport { active.viewport }
+    var metrics: GuestMetrics { active.metrics }
     private var spaceGesture = GuestSpaceGesture()
     private let gesturePrompt = GuestControlPrompt()
     let preferQuickSetup: Bool
     fileprivate let store: MachineStore
     private var window: NSWindow!
-    private var workspace: Workspace?
-    private var phone = PhoneAuthorization()
+    private var workspace: Workspace? { active.workspace }
+    private var phone: PhoneAuthorization { active.phone }
+    private var disk: PhoneDisk? { active.disk }
+    private var sessionSnapshot: SessionSnapshot? { active.snapshot }
+    fileprivate var sessionID: UUID { active.id }
+    private var resumeFullScreen: UUID? {
+        get { active.resumeFullScreen }
+        set { active.resumeFullScreen = newValue }
+    }
+    fileprivate var hasPendingCleanup: Bool { runs.contains { $0.hasPendingCleanup } }
+    // Only one start, restore or installation request may be pending at once.
     private var requestID: UUID?
-    private var disk: PhoneDisk?
-    private var sessionSnapshot: SessionSnapshot?
-    private var pendingCleanup: PlatformCleanupFailure?
-    private let folderCleanup = WorkspaceFolderCleanup()
-    fileprivate var hasPendingCleanup: Bool { pendingCleanup != nil || (workspace == nil && folderCleanup.pending) }
     private var unlocking: Task<Void, Never>?
     private var quitAfterClosing = false
-    private var timeMedia: GuestTimeMedia?
-    private var sessionID = UUID()
-    private var resumeFullScreen: UUID?
     private var changingFullScreen = false
     private var probe: Probe?
     private var probeArguments: [String]?
-    var hasTimeMedia: Bool { timeMedia != nil }
+    var hasTimeMedia: Bool { active.timeMedia != nil }
     var probing: Bool { probe != nil }
     @ViewBuilder var verificationStatus: some View {
         if matched != nil && !probing {
@@ -302,7 +373,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         return (try? store.phonePinData()) == matched.stored
     }
     var needsBinding: Bool {
-        if case .locked = state { return !probing && matched == nil }
+        if case .locked = state { return !probing && matched == nil && !multipleGuests }
         return false
     }
     var canPair: Bool {
@@ -335,7 +406,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     private var idleLibrary: Bool {
-        inLibrary && unobstructed && !VaultWarnings.shared.busy && runtime == nil && workspace == nil && disk == nil &&
+        inLibrary && unobstructed && !VaultWarnings.shared.busy && !multipleGuests && runtime == nil && workspace == nil && disk == nil &&
             sessionSnapshot == nil && unlocking == nil && requestID == nil
     }
 
@@ -346,14 +417,33 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         return navigation.page == .desktop && !probing && unobstructed && hasBinding
     }
 
-    var canBrowse: Bool { canControlDesktop && !changingFullScreen }
+    var canBrowse: Bool { canControlDesktop && !changingFullScreen && access?.busy != true }
 
     var canReturn: Bool { runtime != nil && canSelect && !changingFullScreen }
+    func canReturn(to record: MachineRecord) -> Bool {
+        guard canReturn, let run = run(for: record), case .running = run.state else { return false }
+        return true
+    }
+
+    var canSwitchGuest: Bool {
+        guard canBrowse, let other = slots.other, case .running = other.state else { return false }
+        return other.navigation.page == .library
+    }
+
+    @objc func switchGuest() {
+        guard canSwitchGuest, let other = slots.other, let record = other.navigation.runtime,
+              workspace?.canDisplay == true else { return }
+        pauseGuestCapture()
+        detachDisplay()
+        guard navigation.browse() else { return }
+        resumeFullScreen = window.styleMask.contains(.fullScreen) ? sessionID : nil
+        returnToGuest(record)
+    }
 
     @objc func browseMachines() {
         guard canBrowse, let workspace else { return }
         guard workspace.canDisplay else { return clearBinding(nil) }
-        if guestFocusEnabled { endGuestFocus() }
+        pauseGuestCapture()
         detachDisplay()
         sidebarVisible = true
         guard navigation.browse() else { return }
@@ -362,8 +452,16 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     @objc func returnToDesktop() {
-        guard canReturn, let runtime, let workspace else { return }
-        presentDesktop(runtime, workspace: workspace, entry: .userReturn)
+        if let selected, run(for: selected) != nil { return returnToGuest(selected) }
+        if let runtime { returnToGuest(runtime) }
+    }
+
+    func returnToGuest(_ record: MachineRecord) {
+        guard canReturn(to: record), let run = run(for: record), let machine = run.workspace,
+              run.navigation.page == .library else { return }
+        guard machine.canDisplay, run.disk.map(record.matches) == true, hasBinding else { return clearBinding(nil) }
+        guard slots.focus(run) else { return }
+        presentDesktop(record, workspace: machine, entry: .userReturn)
     }
 
     private func presentDesktop(_ record: MachineRecord, workspace: Workspace,
@@ -458,7 +556,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                     try self.reloadLibrary(selecting: restored?.id)
                     if let restored {
                         guard self.records.contains(restored) else { throw backupChanged }
-                        self.workspaceNotice = nil
+                        self.workspaceNotices[restored.id] = nil
                     }
                 } catch {
                     if restored != nil {
@@ -493,6 +591,25 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     func beginLocalChange() throws -> PhoneContinuationGroup.PresenceIntent {
         guard let matched, hasBinding, let epoch = PhonePower.shared.currentEpoch else { throw PhoneError.order }
         return try PhoneContinuationGroup.shared.beginIntent(in: epoch, phone: matched.fingerprint)
+    }
+
+    func canLaunch(_ record: MachineRecord) -> Bool {
+        guard record.isPhoneDisk, record.problem == nil, selected == record, canSelect,
+              !changingFullScreen, !multipleGuests, !VaultWarnings.shared.busy, requestID == nil,
+              unlocking == nil, (try? requireNewWork()) != nil else { return false }
+        if let current = runtime {
+            guard case .running = state, access?.busy != true, !record.sharesDisk(with: current),
+                  workspace?.canDisplay == true else { return false }
+            return true
+        }
+        return idleLibrary
+    }
+
+    private func checkResources(_ record: MachineRecord, alongside current: MachineRecord?) throws {
+        try record.settings.validateResources()
+        guard let current else { return }
+        try current.settings.validateResources()
+        guard !record.sharesDisk(with: current) else { throw LabError("该系统盘已在运行。") }
     }
 
     var canManage: Bool {
@@ -617,14 +734,24 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         matched = nil
         // The presence callback can invalidate the launch request before its
         // rejection callback arrives. Capture the original record while available.
-        if navigation.page == .starting, let runtime, workspaceNotice == nil {
+        if navigation.page == .starting, let runtime, workspaceNotices[runtime.id] == nil {
             report("操作已中断", phase: restoringSnapshot ? .restoring : .starting, for: runtime)
         }
-        workspaceNotice = workspaceNotice?.afterLock()
+        workspaceNotices = workspaceNotices.compactMapValues { $0.afterLock() }
         resumeFullScreen = nil
         showCreationIssue = false
+        // Neither display can outlive its common login. Detach both before
+        // beginning cleanup; a snapshot on one VM must not delay the other.
         navigation.lock()
         detachDisplay()
+        if let other = slots.other {
+            other.navigation.lock()
+            other.display.isHidden = true
+            other.display.capturesSystemKeys = false
+            other.display.virtualMachine = nil
+            other.display.keys.discard()
+            other.resumeFullScreen = nil
+        }
         coldVolumes.removeAll()
         records = []
         storage = nil
@@ -636,7 +763,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         discardingSnapshot?.cancel()
         discardingSnapshot = nil
         cancelVolumeBackup()
-        closeAccess()
+        for run in runs { closeAccess(run) }
         editorSubmission?.cancel()
         editor = nil
         removal = nil
@@ -650,11 +777,12 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             fputs("测量需要已绑定且在线的安全机：\(reason ?? "连接失败")\n", stderr)
             exit(1)
         }
+        slots.other?.workspace?.disconnect(silent: false)
         if requestID != nil && unlocking == nil && workspace == nil {
             // No VM owns this pending approval. Invalidate queued callbacks too.
             requestID = nil
             phone.queue.sync { phone.reset() }
-            state = .locked
+            returnToLibrary(active)
         } else if canDisconnect || installation != nil || unlocking != nil {
             disconnect(silent: false)
         }
@@ -699,12 +827,11 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     private var isolated: Bool {
         guard !backupInProgress, !VaultWarnings.shared.busy else { return false }
         if case .installing = installation { return false }
-        guard sessionSnapshot == nil, unlocking == nil, !hasPendingCleanup, disk == nil else { return false }
-        guard let workspace else { return true }
-        return display.isHidden && display.virtualMachine == nil && workspace.confirmedIsolated
+        return unlocking == nil && runs.allSatisfy { $0.isolated }
     }
 
     var disconnectTitle: String {
+        if multipleGuests { return "全部锁定" }
         if approvalCode != nil { return "取消请求" }
         if case .activating = state { return "取消本次操作" }
         return sessionSnapshot == nil ? "立即停机" : "冻结并保存"
@@ -746,25 +873,37 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             if #available(macOS 27.0, *) { config.usbControllers = [VZXHCIControllerConfiguration()] }
             try config.validate()
         }
-        try timeMedia?.attach(to: config)
+        try active.timeMedia?.attach(to: config)
         if sessionSnapshot != nil {
             do { try config.validateSaveRestoreSupport() }
             catch { throw LabError("此配置不支持保存快照。请关闭附加设备或将冻结策略改为立即停机。") }
         }
         if let expected { try store.requireCurrent(expected, volume: volume) }
+        let run = active
+        if let platform = config.platform as? VZMacPlatformConfiguration {
+            let hardware = GuestHardware(identifier: platform.machineIdentifier.dataRepresentation,
+                                         address: config.networkDevices.first?.macAddress.string)
+            if let other = slots.other {
+                guard let current = other.hardware, !hardware.conflicts(with: current) else {
+                    throw LabError("两台虚拟机的硬件标识或网络地址相同，无法同时启动。")
+                }
+            }
+            run.hardware = hardware
+        } else if !probing { throw PhoneError.order }
         let session = UUID()
-        sessionID = session
+        run.id = session
         let authority: RuntimeAuthorization = probing ? MockAuthorization() : phone
         return Workspace(configuration: config, phone: authority, disk: disk, snapshot: sessionSnapshot,
-                         screenDetached: { [weak self] in
-            guard let self, sessionID == session else { return false }
-            return display.isHidden && display.virtualMachine == nil && window.firstResponder !== display
-        }, networkChanged: { [weak self] error in
-            guard let self, sessionID == session, case .running = state else { return }
-            networkError = error
-        }) { [weak self] next in
-            guard self?.sessionID == session else { return }
-            self?.show(next, record: expected)
+                         screenDetached: { [weak self, weak run] in
+            guard let self, let run, run.id == session else { return false }
+            return run.display.isHidden && run.display.virtualMachine == nil && window.firstResponder !== run.display
+        }, networkChanged: { [weak self, weak run] error in
+            guard let self, let run, run.id == session, case .running = run.state else { return }
+            run.networkError = error
+            self.objectWillChange.send()
+        }) { [weak self, weak run] next in
+            guard let self, let run, run.id == session, runs.contains(where: { $0 === run }) else { return }
+            show(next, record: expected, run: run)
         }
     }
 
@@ -864,7 +1003,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         probe = copy
         try requireNewWork()
         let machine = try makeWorkspace(at: copy.folder, sharedNetwork: false)
-        workspace = machine
+        active.workspace = machine
         window.orderFront(nil)
         copy.start(machine)
     }
@@ -875,15 +1014,17 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     private func hostInactive(sleep: Bool = true) {
-        let session = sessionID
+        let targets = runs.map { ($0, $0.id) }
         PhonePower.shared.revoke()
         clearBinding("主机状态已改变，请重新验证安全机。")
         // Use the same loss path for a locked screen and impending sleep.
         // Reserve cleanup time within PhonePower's existing eight-second limit.
-        if sleep, !probing, workspace != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, sessionID == session else { return }
-                discardWorkspace()
+        if sleep, !probing {
+            for (run, id) in targets where run.workspace != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak run] in
+                    guard let self, let run, run.id == id else { return }
+                    self.discardWorkspace(run)
+                }
             }
         }
     }
@@ -971,14 +1112,18 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     func select(_ id: URL?) {
-        guard let id, id != selection, canSelect, requestNewWork(), records.contains(where: { $0.id == id }) else { return }
+        guard let id, id != selection, canSelect, let record = records.first(where: { $0.id == id }) else { return }
+        // Returning to an already running guest needs no new authorization, even
+        // during timed verification. Editing and starting still require the phone.
+        if let existing = run(for: record) {
+            guard isRunning(record), existing.workspace?.canDisplay == true else { return }
+        } else if !requestNewWork() { return }
         navigation.select(id)
-        workspaceNotice = nil
         inputID = UUID()
     }
 
     func supportsSetup(_ record: MachineRecord) -> Bool {
-        runtime == nil && !backupInProgress && MachineStore.supportsQuickSetup && (try? requireNewWork()) != nil && store.hasPendingFirstBoot(at: record.folder)
+        !multipleGuests && !backupInProgress && MachineStore.supportsQuickSetup && (try? requireNewWork()) != nil && store.hasPendingFirstBoot(at: record.folder)
     }
 
     @objc func createMachine() {
@@ -1067,14 +1212,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 records[index].problem = "删除失败，无法刷新工作区：\(error.localizedDescription)"
                 storage?[record.id] = nil
             }
-            if selected != previous { workspaceNotice = nil }
+            if selected != previous { workspaceNotices[record.id] = nil }
             throw failure
         }
         records.remove(at: index)
         storage?[record.id] = nil
         if selection == record.id {
             navigation.select(records.first { $0.problem == nil }?.id ?? records.first?.id)
-            workspaceNotice = nil
+            workspaceNotices[record.id] = nil
         }
         removal = nil
     }
@@ -1156,7 +1301,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             RestoreImages.remember(local)
         }
         try reloadLibrary(selecting: record.id)
-        workspaceNotice = nil
+        workspaceNotices[record.id] = nil
         inputID = UUID()
         editor = nil
     }
@@ -1165,7 +1310,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         try requireNewWork()
         guard let epoch = PhonePower.shared.currentEpoch, hasBinding, !probing, tool == nil, editor == nil, removal == nil, installation == nil, unlocking == nil, requestID == nil, selected == record,
               record.isPhoneDisk, record.problem == nil else { throw LabError("工作区已变更或不支持手机授权。") }
-        guard idleLibrary else { throw LabError("工作区正在使用中。") }
+        guard canLaunch(record) else { throw LabError("工作区正在使用中，或当前无法再启动一台。") }
         try store.requireCurrent(record)
         if record.hasSavedSnapshot {
             guard guestPassword == nil, !includeTimeTool, record.settings.effectiveFreezePolicy == .snapshot else {
@@ -1177,7 +1322,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
         guard let pin = matched, try store.phonePinData() == pin.stored else { throw PhoneError.pairing }
         try record.settings.requirePhone(pin)
-        try record.settings.validateResources()
+        try checkResources(record, alongside: runtime)
         let scope = try record.authorizationScope()
         var options: VZMacOSVirtualMachineStartOptions?
         if let guestPassword {
@@ -1185,12 +1330,20 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             options = try MachineStore.quickStartOptions(password: guestPassword, settings: record.settings)
         }
         try requireNewWork()
-        guard navigation.begin(record) else { throw PhoneError.order }
+        // Reserve both the volume and the guest slot before the asynchronous phone prompt.
+        if runtime != nil {
+            let next = GuestRun()
+            next.navigation.unlock()
+            next.navigation.select(record.id)
+            guard next.navigation.begin(record), slots.add(next) else { throw PhoneError.order }
+        } else {
+            guard navigation.begin(record) else { throw PhoneError.order }
+        }
         let operation: WorkspaceNotice.Phase = record.hasSavedSnapshot ? .restoring : .starting
         let request = UUID()
         requestID = request
         lastSaveTime = nil
-        workspaceNotice = nil
+        workspaceNotices[record.id] = nil
         approvalCode = ""
         state = .activating
         let permission = record.settings.phoneFormat.openPermission
@@ -1212,9 +1365,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 phone.queue.sync { self.phone.reset() }
                 requestID = nil
                 report(error.localizedDescription, phase: operation, for: record)
-                navigation.finish()
-                state = .locked
-                if !hasBinding { clearBinding(nil) }
+                returnToLibrary(active)
             }
         }, rejected: { [weak self] reason in
             guard let self, requestID == request else { return }
@@ -1224,9 +1375,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             if unlocking != nil {
                 clearBinding("启动或恢复授权已失效，请重新验证。")
             } else {
-                navigation.finish()
-                state = .locked
-                if !hasBinding { clearBinding(nil) }
+                returnToLibrary(active)
             }
         })
     }
@@ -1235,22 +1384,26 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                                 options: VZMacOSVirtualMachineStartOptions?, includeTimeTool: Bool, request: UUID) {
         state = .activating
         unlocking = Task { [self] in
-            defer { unlocking = nil }
+            defer {
+                unlocking = nil
+                finishPendingQuit()
+            }
             do {
                 try Task.checkCancellation()
                 try requireNewWork()
                 guard let epoch = PhonePower.shared.currentEpoch, let activePin = matched else { throw PhoneError.order }
                 let fingerprint = activePin.fingerprint
-                // A failed RAM reservation must not consume a clean shutdown stamp.
+                try checkResources(record, alongside: companion)
+                // Prepare snapshot storage before consuming a clean shutdown stamp.
                 if record.settings.effectiveFreezePolicy == .snapshot {
-                    sessionSnapshot = try await Task.detached {
+                    active.snapshot = try await Task.detached {
                         try SessionSnapshot(memorySize: record.settings.memoryBytes)
                     }.value
                     try Task.checkCancellation()
                     try requireNewWork()
                     guard requestID == request else { throw PhoneError.order }
                 }
-                disk = try await Task.detached { [store] in
+                active.disk = try await Task.detached { [store] in
                     try store.requireCurrent(record)
                     try PhoneContinuationGroup.shared.requireNewWork(in: epoch, phone: fingerprint)
                     try link.check()
@@ -1286,31 +1439,35 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                     guard requestID == request else { throw PhoneError.order }
                 }
                 try store.requireCurrent(record)
-                try start(record, options: options, includeTimeTool: includeTimeTool)
+                if includeTimeTool {
+                    active.timeMedia = try await Task.detached { try GuestTimeMedia(settings: record.settings) }.value
+                    try Task.checkCancellation()
+                    guard requestID == request else { throw PhoneError.order }
+                }
+                try start(record, options: options)
             } catch let failure as PlatformCleanupFailure {
                 blockUntilCleanup(failure)
             } catch {
-                finishSession(record: record, reason: Task.isCancelled ? "授权已撤销，未启动。" : error.localizedDescription)
+                finishSession(active, record: record, reason: Task.isCancelled ? "授权已撤销，未启动。" : error.localizedDescription)
             }
         }
     }
 
-    private func start(_ record: MachineRecord, options: VZMacOSVirtualMachineStartOptions?, includeTimeTool: Bool) throws {
+    private func start(_ record: MachineRecord, options: VZMacOSVirtualMachineStartOptions?) throws {
         try requireNewWork()
         guard runtime == record, phone.queue.sync(execute: { phone.isValid }) else { throw LabError("手机授权已失效。") }
-        timeMedia = includeTimeTool ? try GuestTimeMedia(settings: record.settings) : nil
         do {
             let prepared = try makeWorkspace(at: record.folder, sharedNetwork: record.settings.sharedNetwork, expected: record)
             try requireNewWork()
-            workspace = prepared
+            active.workspace = prepared
         } catch {
-            timeMedia = nil
+            active.timeMedia = nil
             throw error
         }
         state = .activating
         requestID = nil
-        networkError = nil
-        workspaceNotice = nil
+        active.networkError = nil
+        workspaceNotices[record.id] = nil
         if !window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
         workspace?.authorize(startOptions: options, restoring: record.hasSavedSnapshot) { [store] in store.finishFirstBoot(at: record.folder) }
     }
@@ -1326,32 +1483,40 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         else { workspace?.disconnect(silent: silent) }
     }
 
-    private func closeAccess() {
-        metrics.reading = nil
-        access?.shutdown()
-        access = nil
+    private func closeAccess(_ run: GuestRun) {
+        run.metrics.reading = nil
+        run.busyChanges = nil
+        run.access?.shutdown()
+        run.access = nil
     }
 
     private func startAccess(_ workspace: Workspace) throws {
+        let run = active
         guard !probing, access == nil else { return }
         guard let epoch = PhonePower.shared.currentEpoch, let pin = matched, let disk else { throw PhoneError.order }
         let session = sessionID
         let setup = runtime?.settings.setup.map { SetupOffer(plan: $0, network: runtime?.settings.sharedNetwork == true) }
-        access = try WorkspaceAccess(workspace: workspace, window: window, pin: pin, volume: disk.id,
-                                     epoch: epoch, disk: phone, library: store.root, cleanup: folderCleanup,
-                                     setup: setup) { [weak self, weak workspace] in
+        run.access = try WorkspaceAccess(workspace: workspace, window: window, pin: pin, volume: disk.id,
+                                     epoch: epoch, disk: phone, library: store.root, cleanup: run.folderCleanup,
+                                     setup: setup, canAttachUSB: { [weak self, weak run] in
+            guard let self, let run, self.active === run else { return false }
+            return self.slots.other?.access?.attached == nil && self.slots.other?.access?.busy != true
+        }) { [weak self, weak workspace] in
             guard let self, let workspace, sessionID == session, self.workspace === workspace,
-                  case .running = state, tool == nil, hasBinding else { return false }
+                  case .running = state, tool == nil, hasBinding, navigation.page == .desktop else { return false }
             return true
+        }
+        run.busyChanges = run.access?.$busy.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
         try phone.workspaceRunning(volume: disk.id, epoch: epoch)
         if let settings = runtime?.settings {
             metrics.reading = nil
-            workspace.listenForMetrics(memory: settings.memoryBytes, epoch: epoch) { [weak self, weak workspace] reading in
-                guard let self, let workspace, self.workspace === workspace,
-                      sessionID == session, case .running = state, matched != nil,
+            workspace.listenForMetrics(memory: settings.memoryBytes, epoch: epoch) { [weak self, weak workspace, weak run] reading in
+                guard let self, let workspace, let run, run.workspace === workspace,
+                      run.id == session, case .running = run.state, self.matched != nil,
                       PhonePower.shared.accepts(epoch), reading.isCurrent(at: .now) else { return }
-                metrics.reading = reading
+                run.metrics.reading = reading
             }
         }
         if let setup {
@@ -1359,16 +1524,22 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
     }
 
-    private func show(_ next: LabState, record: MachineRecord?) {
-        guard let workspace else { return }
-        if case .securing = state {
-            if case .stopped(let reason) = next { finishSession(record: record, reason: reason) }
+    private func canRetainVault(on next: LabState) -> Bool {
+        guard case .securing = next, let peer = slots.other, case .running = peer.state,
+              peer.workspace?.canDisplay == true else { return false }
+        return (try? requireNewWork()) != nil
+    }
+
+    private func show(_ next: LabState, record: MachineRecord?, run: GuestRun) {
+        guard let workspace = run.workspace else { return }
+        if case .securing = run.state {
+            if case .stopped(let reason) = next { finishSession(run, record: record, reason: reason) }
             return
         }
         if case .running = next {
-            guard hasBinding else { return clearBinding(nil) }
+            guard active === run, hasBinding else { return clearBinding(nil) }
             state = next
-            reachedRunning = true
+            run.reachedRunning = true
             if probing {
                 display.virtualMachine = workspace.machine
                 display.isHidden = false
@@ -1379,10 +1550,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 presentDesktop(record, workspace: workspace, entry: .started)
             }
         } else {
-            closeAccess()
-            detachDisplay()
-            lockTools()
-            state = next
+            closeAccess(run)
+            if run === active {
+                detachDisplay()
+                // Independent vault transfers belong to the Mac login. The
+                // survivor keeps that login when this guest shuts down cleanly.
+                if !canRetainVault(on: next) { lockTools() }
+            }
+            setState(next, for: run)
             if !probing, matched != nil {
                 switch next {
                 case .freezing, .overdue, .failed, .stopping: clearBinding(nil)
@@ -1391,76 +1566,105 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             }
         }
         if case .paused(let report) = next, !probing, let elapsed = report.saveDuration {
-            lastSaveTime = String(format: "快照已保存 · %.2f 秒", elapsed / .seconds(1))
+            if lastSaveTime != "快照未保存" {
+                lastSaveTime = String(format: "快照已保存 · %.2f 秒", elapsed / .seconds(1))
+            }
             bindingIssue = nil
-            finishSession(record: record, reason: nil)
+            finishSession(run, record: record, reason: nil)
             return
         }
         probe?.observe(next, workspace: workspace, display: display)
         if !probing {
             switch next {
-            case .stopped(let reason): finishSession(record: record, reason: reason)
-            case .locked: finishSession(record: record, reason: nil)
+            case .stopped(let reason): finishSession(run, record: record, reason: reason)
+            case .locked: finishSession(run, record: record, reason: nil)
             default: break
             }
         }
     }
 
-    private func finishSession(record: MachineRecord?, reason: String?) {
-        closeAccess()
-        if reason != nil, reachedRunning, sessionSnapshot != nil {
+    private func finishSession(_ run: GuestRun, record: MachineRecord?, reason: String?) {
+        closeAccess(run)
+        if reason != nil, run.reachedRunning, run.snapshot != nil {
             lastSaveTime = "快照未保存"
-            if quitAfterClosing {
-                quitAfterClosing = false
-                NSApp.reply(toApplicationShouldTerminate: false)
-            }
+            cancelPendingQuit()
         }
-        phone.queue.sync { phone.reset() }
-        phone = PhoneAuthorization()
-        requestID = nil
-        approvalCode = nil
-        sessionID = UUID()
-        workspace = nil
-        timeMedia = nil
+        run.phone.queue.sync { run.phone.reset() }
+        run.phone = PhoneAuthorization()
+        if run === active {
+            requestID = nil
+            approvalCode = nil
+        }
+        run.id = UUID()
+        run.workspace = nil
+        run.timeMedia = nil
         if let reason, let record {
-            let phase: WorkspaceNotice.Phase = reachedRunning ? .stopped : (record.hasSavedSnapshot ? .restoring : .starting)
+            let phase: WorkspaceNotice.Phase = run.reachedRunning ? .stopped : (record.hasSavedSnapshot ? .restoring : .starting)
             report(reason, phase: phase, for: record)
-        } else if reachedRunning {
-            workspaceNotice = nil
+        } else if run.reachedRunning, let record {
+            workspaceNotices[record.id] = nil
         }
-        reachedRunning = false
-        inputID = UUID()
-        if disk != nil || sessionSnapshot != nil || hasPendingCleanup { closeDisk() } else { returnToLibrary() }
+        run.reachedRunning = false
+        if run.disk != nil || run.snapshot != nil || run.hasPendingCleanup {
+            closeDisk(run)
+        } else { returnToLibrary(run) }
     }
 
-    private func returnToLibrary() {
-        navigation.finish()
-        state = .locked
+    private func returnToLibrary(_ run: GuestRun) {
+        let visible = run === active
+        let stopped = run.navigation.runtime
+        run.navigation.finish()
+        run.resumeFullScreen = nil
+        run.hardware = nil
+        run.state = .locked
+        run.networkError = nil
+        objectWillChange.send()
+        if slots.finish(run) {
+            // Never transfer input or a late callback to the surviving VM.
+            if visible, let stopped { navigation.select(stopped.id) }
+            if let stopped, hasBinding, let index = records.firstIndex(where: { $0.id == stopped.id }) {
+                // A resumed guest may have consumed its saved snapshot.
+                if let refreshed = try? store.stoppedRecord(after: stopped),
+                   refreshed.settings.phoneVolumeID == stopped.settings.phoneVolumeID {
+                    records[index] = refreshed
+                }
+            }
+        }
+        if visible {
+            inputID = UUID()
+            updateWindow()
+        }
         if canManage {
             do { try reloadLibrary() }
             catch { clearBinding("无法刷新工作区，请重新验证。") }
         }
-        if matched != nil && !hasBinding && !quitAfterClosing {
-            clearBinding(nil)
-        }
+        if matched != nil && !hasBinding && !quitAfterClosing { clearBinding(nil) }
         if quitAfterClosing {
-            NSApp.reply(toApplicationShouldTerminate: true)
-        } else if window.styleMask.contains(.fullScreen) && !changingFullScreen {
+            finishPendingQuit()
+        } else if visible, window.styleMask.contains(.fullScreen), !changingFullScreen {
             window.toggleFullScreen(nil)
         }
     }
 
     private func blockUntilCleanup(_ failure: PlatformCleanupFailure) {
-        pendingCleanup = failure
+        active.pendingCleanup = failure
         requestID = nil
         approvalCode = nil
         phone.queue.sync { phone.reset() }
         clearBinding(nil)
-        closeDisk()
+        closeDisk(active)
     }
 
-    private func closingFailed(_ failure: LabState) {
-        state = failure
+    private func finishPendingQuit() {
+        guard quitAfterClosing, installation == nil, !backupInProgress,
+              slots.readyToQuit(startPending: unlocking != nil || requestID != nil, retired: {
+                  $0.workspace == nil && $0.disk == nil && $0.snapshot == nil && !$0.hasPendingCleanup
+              }) else { return }
+        quitAfterClosing = false
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func cancelPendingQuit() {
         if quitAfterClosing {
             quitAfterClosing = false
             NSApp.reply(toApplicationShouldTerminate: false)
@@ -1468,12 +1672,18 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     func closeDisk() {
-        guard workspace == nil, hasPendingCleanup || disk != nil || sessionSnapshot != nil else { return }
-        let folders = folderCleanup
-        let pending = pendingCleanup
-        let image = sessionSnapshot
-        let volume = disk
-        state = .securing
+        for run in runs {
+            if case .detachFailed = run.state { closeDisk(run) }
+        }
+    }
+
+    private func closeDisk(_ run: GuestRun) {
+        guard run.workspace == nil, run.hasPendingCleanup || run.disk != nil || run.snapshot != nil else { return }
+        let folders = run.folderCleanup
+        let pending = run.pendingCleanup
+        let image = run.snapshot
+        let volume = run.disk
+        setState(.securing, for: run)
         Task { [self] in
             let failures = await Task.detached {
                 func attempt(_ close: () throws -> Void) -> String? {
@@ -1485,14 +1695,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                         folders: attempt { try folders.drain() },
                         earlier: attempt { try pending?.retryDetach() })
             }.value
-            if failures.volume == nil { disk = nil }
-            if failures.snapshot == nil { sessionSnapshot = nil }
-            if failures.earlier == nil { pendingCleanup = nil }
+            if failures.volume == nil { run.disk = nil }
+            if failures.snapshot == nil { run.snapshot = nil }
+            if failures.earlier == nil { run.pendingCleanup = nil }
             if let message = failures.volume ?? failures.snapshot ?? failures.folders ?? failures.earlier {
-                closingFailed(.detachFailed(message))
-            } else {
-                returnToLibrary()
-            }
+                setState(.detachFailed(message), for: run)
+                cancelPendingQuit()
+                if multipleGuests && matched != nil { clearBinding("未能清理临时内存卷，请重试。") }
+            } else { returnToLibrary(run) }
         }
     }
 
@@ -1524,7 +1734,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                         try group.requireFresh(intent)
                     }
                     try self.reloadLibrary(selecting: record.id)
-                    self.workspaceNotice = nil
+                    self.workspaceNotices[record.id] = nil
                 } catch {
                     if self.bindingID == original, self.inLibrary, !Task.isCancelled {
                         await NSAlert(error: error).beginSheetModal(for: self.window)
@@ -1534,12 +1744,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
     }
 
-    private func discardWorkspace() {
-        guard let workspace, !probing else { return }
-        closeAccess()
-        requestID = nil
-        approvalCode = nil
-        detachDisplay()
+    private func discardWorkspace(_ run: GuestRun) {
+        guard let workspace = run.workspace, !probing else { return }
+        closeAccess(run)
+        if active === run {
+            requestID = nil
+            approvalCode = nil
+            detachDisplay()
+        }
         workspace.discardSession()
     }
 
@@ -1604,6 +1816,31 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             probe.abort("测试被中止")
             return .terminateLater
         }
+        if multipleGuests {
+            guard !quitAfterClosing else { return .terminateLater }
+            if hasCleanupFailure {
+                closeDisk()
+                return .terminateCancel
+            }
+            let current = runs.map(\.id)
+            let login = bindingID
+            let warnings = VaultWarnings.shared
+            let files = warnings.pending.count
+            let backups = backupWarnings.count
+            let alert = NSAlert()
+            alert.messageText = "锁定所有工作区并退出？"
+            alert.informativeText = "两台虚拟机将分别按各自的冻结设置处理。立即停机的工作区会丢失未保存的进度。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "全部锁定并退出").hasDestructiveAction = true
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            if warnings.busy || warnings.pending.count > files || backupWarnings.count > backups {
+                guard confirmPendingReports() else { return .terminateCancel }
+            }
+            guard bindingID == login, current == runs.map(\.id), !hasCleanupFailure else { return .terminateCancel }
+            quitAfterClosing = true
+            clearBinding(nil)
+            return .terminateLater
+        }
         if let unlocking {
             unlocking.cancel()
             phone.queue.sync { phone.reset() }
@@ -1652,7 +1889,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             return .terminateCancel
         }
         quitAfterClosing = true
-        discardWorkspace()
+        discardWorkspace(active)
         return .terminateLater
     }
 
@@ -1716,6 +1953,21 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
 
     @objc func endSession() {
         guard canEndSession else { return }
+        if multipleGuests {
+            let alert = NSAlert()
+            alert.messageText = "锁定两个工作区？"
+            alert.informativeText = "两台虚拟机都会结束当前会话。只关闭一台时，请先让手机保持在线授权，再在那台虚拟机内正常关机。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "全部锁定").hasDestructiveAction = true
+            let login = bindingID
+            let current = runs.map(\.id)
+            alert.beginSheetModal(for: window) { [weak self] result in
+                guard let self, result == .alertSecondButtonReturn, self.bindingID == login,
+                      self.runs.map(\.id) == current else { return }
+                self.lockApplication()
+            }
+            return
+        }
         guard case .running = state, sessionSnapshot == nil else {
             disconnect(silent: false)
             return
@@ -1966,6 +2218,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         sidebar.keyEquivalentModifierMask = [.command, .control]
         sidebar.target = self
         view.addItem(.separator())
+        view.addItem(withTitle: "切换到另一台虚拟机", action: #selector(switchGuest), keyEquivalent: "").target = self
         view.addItem(withTitle: "显示手势控件…", action: #selector(toggleGestureControls), keyEquivalent: "").target = self
         view.addItem(withTitle: "虚拟机上一个空间", action: #selector(previousGuestSpace), keyEquivalent: "").target = self
         view.addItem(withTitle: "虚拟机调度中心", action: #selector(guestOverview), keyEquivalent: "").target = self
@@ -1997,6 +2250,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         case #selector(lockApplication), #selector(about): return true
         case #selector(toggleSidebar): return canSelect
         case #selector(browseMachines): return canBrowse
+        case #selector(switchGuest): return canSwitchGuest
         case #selector(toggleGestureControls): return guestFocusEnabled || canControlDesktop
         case #selector(previousGuestSpace), #selector(guestOverview), #selector(nextGuestSpace): return canControlDesktop
         case #selector(returnToDesktop): return canReturn

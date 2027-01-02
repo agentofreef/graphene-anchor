@@ -182,10 +182,26 @@ class MainActivity : Activity() {
         val app = Uri.fromParts("package", packageName, null)
         val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app)
         val intents = when (action) {
-            SetupAction.NOTIFICATIONS, SetupAction.NOTIFICATION_SETTINGS -> listOf(
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
-                details
-            )
+            SetupAction.NOTIFICATIONS, SetupAction.NOTIFICATION_SETTINGS,
+            SetupAction.LOCK_SCREEN_SETTINGS, SetupAction.COUNTDOWN_SETTINGS, SetupAction.LIVE_UPDATE_SETTINGS -> buildList {
+                if (action == SetupAction.LIVE_UPDATE_SETTINGS) {
+                    add(Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                }
+                if (action == SetupAction.LOCK_SCREEN_SETTINGS) {
+                    // Some system settings apps have no dedicated lock screen page.
+                    add(Intent("android.settings.LOCK_SCREEN_NOTIFICATIONS_SETTINGS").setPackage("com.android.settings"))
+                }
+                if (action == SetupAction.COUNTDOWN_SETTINGS) {
+                    runCatching { VerificationService.ensureCountdownChannel(this@MainActivity) }.getOrNull()?.let {
+                        add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, it.id))
+                    }
+                }
+                add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                add(details)
+            }
             SetupAction.BACKGROUND, SetupAction.NEARBY, SetupAction.NEARBY_SETTINGS -> listOf(details)
             SetupAction.PHONE_LOCK -> listOf(PhoneLock.request(this), Intent(Settings.ACTION_SECURITY_SETTINGS))
             SetupAction.BLUETOOTH_SETTINGS -> listOf(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))

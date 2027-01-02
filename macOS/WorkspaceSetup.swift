@@ -111,18 +111,9 @@ struct SetupOffer: Equatable, Sendable {
     }
 }
 
-// Shared by the assistant and the actual RAM reservation. Availability is
-// transient, so check it only when starting and never as a catalog filter.
+// Size of the temporary snapshot volume, including VM state and format overhead.
 enum SnapshotBudget {
     static func capacity(for memory: UInt64) -> UInt64 {
         memory + max(memory / 4, 128 << 20)
-    }
-
-    static func minimumPhysical(for memory: UInt64) -> UInt64 {
-        memory + capacity(for: memory) + (8 << 30)
-    }
-
-    static func minimumAvailable(for memory: UInt64) -> UInt64 {
-        memory + capacity(for: memory) + (4 << 30)
     }
 }

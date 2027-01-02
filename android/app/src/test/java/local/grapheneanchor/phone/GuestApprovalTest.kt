@@ -7,6 +7,7 @@ class GuestApprovalTest {
     @Test fun everyFileHasASignedContentDigestAndUsbHasNone() = GuestApprovalChecks.contentDigests()
     @Test fun folderShareRequiresOneDirectoryIdentityAndExactTarget() = GuestApprovalChecks.folderShares()
     @Test fun signedRequestRequiresExactOpenVolumeAndPresence() = GuestApprovalChecks.controls()
+    @Test fun twoDisksHaveSeparateApprovalsAndGuestAccess() = GuestApprovalChecks.parallelDisks()
     @Test fun backupsAreIndependentForegroundControls() = GuestApprovalChecks.backupPermissions()
     @Test fun signedColdBackupAndRestore() = VolumeBackupChecks.run()
     @Test fun backupBufferWipePreservesProofFraming() = GuestApprovalChecks.controlBufferWipe()

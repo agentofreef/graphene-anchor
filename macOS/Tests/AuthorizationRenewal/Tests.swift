@@ -276,6 +276,8 @@ private enum Tests {
         catch { fputs("Backup authorization regression failed: \(error)\n", stderr); exit(1) }
         do { try PhoneSession.checkReadiness() }
         catch { fputs("Readiness regression failed: \(error)\n", stderr); exit(1) }
+        do { try PhoneSession.checkConcurrentWorkspaces() }
+        catch { fputs("Concurrent authorization regression failed: \(error)\n", stderr); exit(1) }
         do { try PhoneSession.checkApprovalLoss() }
         catch { fputs("Protected approval regression failed\n", stderr); exit(1) }
         for scenario in PhoneSession.Scenario.allCases {

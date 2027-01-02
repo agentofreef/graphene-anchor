@@ -10,6 +10,7 @@ final class PhoneBlockLink: BlockDelivery {
     private let pin: PhonePin
     private var crypto: PhoneCryptoClient?
     private let epoch: UUID
+    private let workspaceLease = PhonePower.WorkspaceLease()
     private let queue = DispatchQueue(label: "lab.disk.tls", qos: .userInitiated)
     private let connection: NWConnection
     private let condition = NSCondition()
@@ -38,7 +39,9 @@ final class PhoneBlockLink: BlockDelivery {
     func start(header: Data, signedRound: Data, scheduled: ContinuousClock.Instant, service: PhoneCryptoClient?,
                connected: @escaping () -> Void) {
         guard (service != nil) == permission.isLocalDisk else { return close() }
-        if permission.isOpeningDisk, !PhonePower.shared.bindWorkspace(epoch, until: deadline) { return close() }
+        if permission.isOpeningDisk, !PhonePower.shared.bindWorkspace(epoch, lease: workspaceLease, until: deadline) {
+            return close()
+        }
         if let service {
             do {
                 condition.lock()
@@ -83,7 +86,9 @@ final class PhoneBlockLink: BlockDelivery {
             deadline = min(deadline, limit)
             // Ordinary rounds continue during TLS/GAD3. Background proofs require an established link.
             guard permission.isLocalDisk, let crypto, proofValid,
-                  ready || proof.continuationDeadline == nil else { throw PhoneError.order }
+                  ready || proof.continuationDeadline == nil,
+                  !permission.isOpeningDisk || PhonePower.shared.bindWorkspace(epoch, lease: workspaceLease, until: deadline)
+            else { throw PhoneError.order }
             return crypto
         }
         try service.renew(proof.signedRound, reply: reply)
@@ -100,7 +105,7 @@ final class PhoneBlockLink: BlockDelivery {
     private func applyDeadline(_ limit: ContinuousClock.Instant, verifiedByService: Bool) -> Bool {
         condition.lock()
         guard permission.isLocalDisk == verifiedByService, proofValid, ContinuousClock.now < limit,
-              !permission.isOpeningDisk || PhonePower.shared.bindWorkspace(epoch, until: limit) else {
+              !permission.isOpeningDisk || PhonePower.shared.bindWorkspace(epoch, lease: workspaceLease, until: limit) else {
             closeAndUnlock()
             return false
         }
@@ -170,10 +175,19 @@ final class PhoneBlockLink: BlockDelivery {
         closeAndUnlock()
     }
 
-    private func closeAndUnlock() {
+    func finishVerifiedWorkspace() {
+        condition.lock()
+        closeAndUnlock(verifiedShutdown: true)
+    }
+
+    private func closeAndUnlock(verifiedShutdown: Bool = false) {
         guard !closed else { condition.unlock(); return }
+        let completed = verifiedShutdown && authorized
         closed = true
-        if permission.isOpeningDisk { PhonePower.shared.revoke(ifCurrent: epoch) }
+        if permission.isOpeningDisk,
+           !completed || !PhonePower.shared.finishWorkspace(epoch, lease: workspaceLease) {
+            PhonePower.shared.revoke(ifCurrent: epoch)
+        }
         let service = crypto
         crypto = nil
         inbox.clear()

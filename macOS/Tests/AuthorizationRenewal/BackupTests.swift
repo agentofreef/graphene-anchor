@@ -186,7 +186,8 @@ private extension PhoneSession {
         let result = exporting ? f.sealed : f.config
         let frame = try f.receipt(proof, result: result)
         let presence = try PhoneProof.randomBytes()
-        let volume = try PhoneProof.randomBytes()
+        let volume = try PhoneProof(pin: f.pin, workspace: PhoneProof.randomBytes(), binding: PhoneProof.randomBytes(),
+                                    permission: .openSession, identity: f.identity, manifest: Data()).header
         let op = request.permission
         let s = try PhoneSession(queue: queue, pin: f.pin, workspace: request.digest, permission: op,
                                  identity: f.identity, epoch: epoch, manifest: request.bytes,

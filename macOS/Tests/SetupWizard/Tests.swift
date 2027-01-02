@@ -2,10 +2,9 @@ import Foundation
 
 @main struct SetupTests {
     static func main() throws {
-        for (memory, minimum) in [(8,26),(12,35),(16,44)] {
-            let size = UInt64(memory) << 30
-            precondition(SnapshotBudget.minimumPhysical(for: size) == UInt64(minimum) << 30)
-            precondition(SnapshotBudget.minimumAvailable(for: size) == UInt64(minimum - 4) << 30)
+        // Snapshot size determines temporary storage only, never a host RAM threshold.
+        for (guestGiB, volumeGiB) in [(8,10), (12,15), (16,20)] {
+            precondition(SnapshotBudget.capacity(for: UInt64(guestGiB) << 30) == UInt64(volumeGiB) << 30)
         }
         let plan = WorkspaceSetup()
         precondition(plan.wallpaper && plan.inputs == [.abc, .pinyin])

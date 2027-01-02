@@ -1,6 +1,7 @@
 import Foundation
 
 struct WorkspaceNotice {
+    static let limitExceeded = "已达到系统的虚拟机运行上限。请先关闭其他虚拟机。"
     struct Target: Equatable {
         let workspace: URL
         private let phone: Data
@@ -43,7 +44,7 @@ struct WorkspaceNotice {
         if lifetime == .awaitingLogin { return self }
         let safeReason: String
         switch reason {
-        case "未保留运行进度", "已撤销授权", "手机审批超时", "手机已拒绝、撤销或断开连接":
+        case Self.limitExceeded, "未保留运行进度", "已撤销授权", "手机审批超时", "手机已拒绝、撤销或断开连接":
             safeReason = reason
         default:
             safeReason = phase == .stopped ? "会话已中断，请核对保存状态。" : "操作已中断，请重新申请手机批准。"

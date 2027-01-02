@@ -313,6 +313,29 @@ enum PipeTests {
         f.checkClosed(login, launch, disk, replacement)
     }
 
+    private static func concurrentWorkspaces() {
+        let f = Fixture()
+        // One presence followed by independently approved control/data pairs.
+        let links = [f.attach(), f.attach(), f.attach(dataChannel: true), f.attach(), f.attach(dataChannel: true)]
+        for link in links.reversed() { link.stateUpdateHandler?(.ready) }
+        var reply = Data()
+        for i in links.indices.reversed() {
+            let id = UInt16(i + 1)
+            reply += frame(id, .bytes, Data([UInt8(id)]))
+        }
+        f.feed(reply)
+        for i in links.indices {
+            precondition(links[i].sent == Data([UInt8(i + 1)]))
+            links[i].finishSend()
+        }
+        f.feed(frame(2, .close) + frame(3, .close) + frame(2, .bytes, Data([99])))
+        f.feed(frame(1, .bytes, Data([6])) + frame(4, .bytes, Data([7])) + frame(5, .bytes, Data([8])))
+        precondition(links.map(\.sent) == [Data([1, 6]), Data([2]), Data([3]), Data([4, 7]), Data([5, 8])])
+        precondition(f.closed == 0 && links.map(\.cancellations) == [0, 1, 1, 0, 0])
+        f.pipe.close()
+        precondition(f.closed == 1 && links.allSatisfy { $0.cancellations == 1 })
+    }
+
     private static func shortWrites() {
         let f = Fixture()
         let bulk = f.attach(dataChannel: true)
@@ -567,6 +590,7 @@ enum PipeTests {
     static func run() {
         scheduledStreams()
         multiplex()
+        concurrentWorkspaces()
         shortWrites()
         inboundBackpressure()
         limits()

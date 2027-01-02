@@ -9,10 +9,10 @@ mac=$(cd "$here/../.." && pwd -P)
 serial=${1:-}
 mode=${2:-roundtrip}
 if [[ $# -gt 2 || ! $serial =~ ^emulator-[0-9]+$ ]]; then
-    echo 'usage: run emulator-PORT [roundtrip|deny|timeout|tamper|cancel]' >&2
+    echo 'usage: run emulator-PORT [roundtrip|deny|timeout|tamper|cancel|parallel]' >&2
     exit 2
 fi
-case $mode in roundtrip|deny|timeout|tamper|cancel) ;; *) exit 2 ;; esac
+case $mode in roundtrip|deny|timeout|tamper|cancel|parallel) ;; *) exit 2 ;; esac
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
 adb="$sdk/platform-tools/adb"
 app=local.grapheneanchor.phone
@@ -50,5 +50,8 @@ control=1
 phone forward --no-rebind tcp:39444 tcp:39444
 data=1
 echo '仅限临时模拟器，逐次核对完整核对码。在「绑定 Mac」点击「手动登记」。'
+if [[ $mode == parallel ]]; then
+    echo '保持前台，依次批准登记、创建 A、创建 B、打开 A、打开 B、重新打开 A。'
+fi
 phone exec-out run-as "$app" cat files/phone.pin |
     GA_SIMULATOR_MEMORY_SIGNING=1 "$mac/lab" backup-exchange-test "$stage" "$mode"

@@ -40,9 +40,9 @@ xcrun swift macOS/Tools/USBSigning.swift check "$profile"
 
 - `usb-status [APP]` 在下载、构建和发布分支前直接转交 `xcrun swift "$here/Tools/USBSigning.swift" status` 及可选路径，保留退出状态。仅诊断本地开发包。离线构建需预先备好 `macOS/.build/InstallationTool.entitlements`，否则现有构建脚本会尝试下载 Apple 样例。
 - `usb-app PROFILE` 只走 GUI 主应用配置，不写入 `GrapheneAnchorLabCLI`。保留 Apple 样例与 XPC 权限摘要校验。主应用基础权限加入网络客户端、服务端后，调用 `USBSigning.swift prepare PROFILE BASE_PLIST NEW_DIR`。在私有暂存区新建目录，写入 `signer.plist`、`host.entitlements` 和原始描述文件。
-- 仅在预检成功后消费输出。关闭命令跟踪，不打印签名材料。用 `signer.plist` 中的同一个 `identity` 和 `--options runtime` 从内向外分别签 GuestTransfer、XPC、主应用。仅限本机开发，使用 `--timestamp=none`。GuestTransfer 仍无权限，XPC 仍只有沙盒和网络客户端。分别签完再将其 CDHash 绑定入主应用 Info.plist。禁止递归签名。
+- 仅在预检成功后消费输出。关闭命令跟踪，不打印签名材料。用 `signer.plist` 中的同一个 `identity` 和 `--options runtime` 从内向外分别签客机工具、两个 XPC 和主应用。仅限本机开发，使用 `--timestamp=none`。GuestTransfer 仍无权限，XPC 仍只有沙盒和网络客户端。分别签完再将其 CDHash 绑定入主应用 Info.plist。两个加解密服务分别校验 GrapheneAnchorCryptoHash 和 GrapheneAnchorCrypto2Hash，详见[双机并行](../security/parallel-workspaces.md)。禁止递归签名。
 - 仅主应用增加 `Contents/embedded.provisionprofile`，签名前从 `$stage/usb` 原样复制。主应用仅在原三项权限上增加 USB、`com.apple.application-identifier` 和 `com.apple.developer.team-identifier`。不得照抄整个描述文件的授权列表或启用调试权限。
-- 仅此模式扩展精确文件清单，逐字节核对内嵌描述文件。三个签名都在原有要求上追加 `signer.plist` 中的 `requirement`，检查 Apple 签发链、证书和团队。保留 `codesign --verify --deep --strict`、精确权限、运行时标志 `0x10000(runtime)`、Info.plist 和散列校验。临时签名路径的检查保持原样。隔离普通缓存与发布路径，失败清理本次暂存，拒绝降级重试。
+- 仅此模式扩展精确文件清单，逐字节核对内嵌描述文件。每个签名都在原有要求上追加 `signer.plist` 中的 `requirement`，检查 Apple 签发链、证书和团队。保留 `codesign --verify --deep --strict`、精确权限、运行时标志 `0x10000(runtime)`、Info.plist 和散列校验。临时签名路径的检查保持原样。隔离普通缓存与发布路径，失败清理本次暂存，拒绝降级重试。
 
 预检使用系统 Security 框架离线检查 CMS 签名和签发链，核对描述文件中的平台、日期、团队、App ID、权限、本机和证书。SHA-1 仅用作 `codesign` 的证书选择标识。描述文件的 plist 视图供预检使用。系统以签名的 DER 内容判定实际授权。离线预检不能证明实时撤销状态、应用能启动、外设可独占或手机已批准。
 

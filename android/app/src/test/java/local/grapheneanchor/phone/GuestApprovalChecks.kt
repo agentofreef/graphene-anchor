@@ -195,6 +195,79 @@ internal object GuestApprovalChecks {
             header + key + sign(header) + ByteBuffer.allocate(2).putShort(body.size.toShort()).array() + body
     }
 
+    fun parallelDisks() {
+        val directory = Files.createTempDirectory("ga-dual-").toFile()
+        try {
+            val registry = ClientRegistry(directory)
+            val mac = Mac()
+            registry.enroll(mac.key) {}
+            fun control(op: Int, id: ByteArray, session: Int, body: ByteArray = byteArrayOf()): PhoneProtocol {
+                val frame = mac.frame(mac.header(op, id, session), body)
+                return PhoneProtocol(DataInputStream(frame.inputStream()), mac.proof, mac.binding, registry)
+            }
+            val presence = control(8, volume, 1)
+            val a = control(12, volume, 2)
+            val second = volume.copyOf().apply { this[lastIndex] = 9 }
+            val b = control(12, second, 3)
+            val third = control(12, nonce, 4)
+            a.checkDiskAdmission(emptyList())
+            b.checkDiskAdmission(listOf(a))
+            check(a.workspace == b.workspace && !a.headerHash.contentEquals(b.headerHash))
+            for (op in listOf(3, 10, 12)) {
+                // Even a fresh header or different format cannot open the same full volume ID.
+                rejected { control(op, volume, 5).checkDiskAdmission(listOf(a)) }
+                control(op, second, 6).checkDiskAdmission(listOf(a))
+                rejected { control(op, nonce, 7).checkDiskAdmission(listOf(a, b)) }
+            }
+            for (op in listOf(2, 9, 11)) {
+                val create = control(op, nonce, 8)
+                create.checkDiskAdmission(emptyList())
+                rejected { create.checkDiskAdmission(listOf(a)) }
+                rejected { a.checkDiskAdmission(listOf(create)) }
+            }
+
+            val link = BleConnection()
+            var liveA = true
+            val firstDisk = GuestVolume(a, presence, link) { liveA }
+            var liveB = true
+            val secondDisk = GuestVolume(b, presence, link) { liveB }
+            fun keepVault(vararg disks: GuestVolume, foreground: Boolean = true,
+                          failure: Throwable? = java.io.EOFException()) =
+                firstDisk.keepsVaultOnClose(disks.asList(), foreground, failure)
+            check(keepVault(firstDisk, secondDisk))
+            check(!keepVault(firstDisk))
+            check(!keepVault(secondDisk, foreground = false))
+            check(!keepVault(secondDisk, failure = java.net.SocketTimeoutException()))
+            check(!keepVault(secondDisk, failure = IllegalStateException("invalid proof")))
+            check(!keepVault(GuestVolume(a, presence, link) { true }))
+            check(!keepVault(GuestVolume(b, control(8, volume, 12), link) { true }))
+            check(!keepVault(GuestVolume(b, presence, BleConnection()) { true }))
+            liveB = false
+            check(!keepVault(secondDisk))
+            liveB = true
+            fun request(opening: PhoneProtocol, id: ByteArray = opening.workspaceId): PhoneProtocol {
+                val body = manifest(id = id, hash = opening.headerHash)
+                return control(13, body.sha256(), 9, body)
+            }
+            rejected { secondDisk.bind(request(a), presence, link) }
+            rejected { firstDisk.bind(request(b), presence, link) }
+            rejected { firstDisk.bind(request(a, second), presence, link) }
+            firstDisk.bind(request(a), presence, link)
+            liveA = false
+            check(keepVault(secondDisk))
+            check(!secondDisk.keepsVaultOnClose(listOf(firstDisk), true, java.io.EOFException()))
+            rejected { firstDisk.checkLive() }
+            secondDisk.bind(request(b), presence, link)
+            third.checkDiskAdmission(listOf(b))
+            rejected { secondDisk.bind(request(b), presence, link) }
+            link.invalidate()
+            check(!keepVault(secondDisk))
+            rejected { secondDisk.checkLive() }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     fun controls() {
         val directory = Files.createTempDirectory("ga-guest-").toFile()
         try {
@@ -475,6 +548,7 @@ internal object GuestApprovalChecks {
         contentDigests()
         folderShares()
         controls()
+        parallelDisks()
         backupPermissions()
         VolumeBackupChecks.run()
         backupInterruptions()

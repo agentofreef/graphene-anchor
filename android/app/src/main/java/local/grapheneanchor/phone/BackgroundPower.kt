@@ -2,13 +2,45 @@ package local.grapheneanchor.phone
 
 import android.Manifest
 import android.app.ActivityManager
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.PowerManager
+import android.provider.Settings
 
 internal enum class SetupAction {
-    NOTIFICATIONS, NOTIFICATION_SETTINGS, BACKGROUND, BATTERY, PHONE_LOCK, NEARBY, NEARBY_SETTINGS, BLUETOOTH_SETTINGS
+    NOTIFICATIONS, NOTIFICATION_SETTINGS, LOCK_SCREEN_SETTINGS, COUNTDOWN_SETTINGS, LIVE_UPDATE_SETTINGS,
+    BACKGROUND, BATTERY, PHONE_LOCK, NEARBY, NEARBY_SETTINGS, BLUETOOTH_SETTINGS
+}
+
+/** Advisory only. A posted notification says nothing about what System UI actually renders. */
+internal enum class LockScreenNotice(val label: String) {
+    SYSTEM_HIDDEN("系统已关闭"), CHANNEL_HIDDEN("已隐藏"), PRIVATE("可能隐藏内容"),
+    QUIET("静默通知"), CHECK("检查设置");
+
+    val hidden get() = this == SYSTEM_HIDDEN || this == CHANNEL_HIDDEN
+
+    companion object {
+        fun read(context: Context): LockScreenNotice {
+            // AOSP marks this preference readable. Vendors may omit or restrict it.
+            val enabled = runCatching {
+                Settings.Secure.getInt(context.contentResolver, "lock_screen_show_notifications")
+            }.getOrNull()
+            val channel = runCatching {
+                context.getSystemService(NotificationManager::class.java)?.let(VerificationService::countdownChannel)
+            }.getOrNull()
+            return status(enabled, channel?.importance, channel?.lockscreenVisibility)
+        }
+
+        fun status(enabled: Int?, importance: Int?, visibility: Int?) = when {
+            enabled == 0 -> SYSTEM_HIDDEN
+            visibility == Notification.VISIBILITY_SECRET -> CHANNEL_HIDDEN
+            visibility == Notification.VISIBILITY_PRIVATE -> PRIVATE
+            importance in NotificationManager.IMPORTANCE_MIN..NotificationManager.IMPORTANCE_LOW -> QUIET
+            else -> CHECK
+        }
+    }
 }
 
 private fun backgroundAllowed(context: Context) = runCatching {

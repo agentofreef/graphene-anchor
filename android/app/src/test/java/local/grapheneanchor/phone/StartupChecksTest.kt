@@ -1,5 +1,6 @@
 package local.grapheneanchor.phone
 
+import android.app.Notification
 import android.app.NotificationManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -49,6 +50,22 @@ class StartupChecksTest {
         assertNull(StartupChecks.channelEnabled(NotificationManager.IMPORTANCE_UNSPECIFIED))
         assertEquals(false, StartupChecks.channelEnabled(NotificationManager.IMPORTANCE_NONE))
         assertEquals(true, StartupChecks.channelEnabled(NotificationManager.IMPORTANCE_LOW))
+    }
+
+    @Test fun postingAndLockScreenVisibilityAreSeparate() {
+        val normal = NotificationManager.IMPORTANCE_DEFAULT
+        val low = NotificationManager.IMPORTANCE_LOW
+        val public = Notification.VISIBILITY_PUBLIC
+        assertEquals(true, StartupChecks.channelEnabled(normal))
+        assertEquals(LockScreenNotice.SYSTEM_HIDDEN, LockScreenNotice.status(0, normal, public))
+        assertEquals(LockScreenNotice.CHANNEL_HIDDEN,
+            LockScreenNotice.status(1, normal, Notification.VISIBILITY_SECRET))
+        assertEquals(LockScreenNotice.PRIVATE, LockScreenNotice.status(1, normal, Notification.VISIBILITY_PRIVATE))
+        assertEquals(LockScreenNotice.QUIET, LockScreenNotice.status(1, low, public))
+        // Neither posting nor a public notification proves that an OEM shows it.
+        assertEquals(LockScreenNotice.CHECK, LockScreenNotice.status(1, normal, public))
+        assertEquals(LockScreenNotice.CHECK, LockScreenNotice.status(null, null, null))
+        assertEquals(LockScreenNotice.CHECK, LockScreenNotice.status(1, normal, -1000))
     }
 
     @Test fun batteryExemptionNeverOverridesAnExplicitBackgroundRestriction() {

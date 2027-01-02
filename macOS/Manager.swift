@@ -137,13 +137,16 @@ struct Manager: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
-                    if let access = desktop.access {
-                        ActiveDevices(access: access)
-                        WorkspaceAccessStatus(access: access)
+                    ForEach(desktop.occupiedRecords) { record in
+                        if let access = desktop.access(for: record) {
+                            ActiveDevices(access: access, name: desktop.multipleGuests ? record.settings.name : nil)
+                            if record == desktop.runtime { WorkspaceAccessStatus(access: access) }
+                        }
                     }
                     HStack {
                         if let verification = desktop.workspaceVerification {
-                            VerificationStatus(read: verification, volumeActive: true)
+                            VerificationStatus(read: verification, volumeActive: true, parallel: desktop.multipleGuests)
+                                .id(desktop.runtime?.id)
                         } else { desktop.verificationStatus }
                         Spacer()
                         Button("加密文件…", systemImage: "lock.doc", action: desktop.openVault)
@@ -182,16 +185,18 @@ struct Manager: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             List(selection: Binding(get: { desktop.selection }, set: desktop.select)) {
-                if let runtime = desktop.runtime {
-                    Section("运行中") {
-                        row(runtime, running: true)
-                            .onTapGesture(perform: desktop.returnToDesktop)
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityHint("回到正在运行的虚拟机桌面")
-                            .accessibilityAction { desktop.returnToDesktop() }
+                if !desktop.occupiedRecords.isEmpty {
+                    Section("运行中 · \(desktop.occupiedRecords.filter(desktop.isRunning).count)") {
+                        ForEach(desktop.occupiedRecords) { record in
+                            row(record, running: true)
+                                .onTapGesture { desktop.returnToGuest(record) }
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityHint("回到正在运行的虚拟机桌面")
+                                .accessibilityAction { desktop.returnToGuest(record) }
+                        }
                     }
                 }
-                let remaining = desktop.records.filter { $0.id != desktop.runtime?.id }
+                let remaining = desktop.records.filter { !desktop.occupiedRecords.contains($0) }
                 if !remaining.isEmpty {
                     Section(desktop.runtime == nil ? "工作区" : "其他工作区") {
                         ForEach(remaining) { record in row(record, running: false) }
@@ -225,7 +230,7 @@ struct Manager: View {
     }
 
     private func row(_ record: MachineRecord, running: Bool) -> some View {
-        let status = running ? "运行中" : record.problem != nil ? "配置异常" :
+        let status = running ? (desktop.isRunning(record) ? "运行中" : "正在关闭") : record.problem != nil ? "配置异常" :
             record.hasSavedSnapshot ? "已保存快照" : usage(record)
         return Label {
             VStack(alignment: .leading, spacing: 3) {
@@ -239,8 +244,8 @@ struct Manager: View {
         .contentShape(Rectangle()).tag(record.id).help(record.settings.name)
         .contextMenu {
             if running {
-                Button("回到桌面", systemImage: "desktopcomputer", action: desktop.returnToDesktop)
-                    .disabled(!desktop.canReturn)
+                Button("回到桌面", systemImage: "desktopcomputer") { desktop.returnToGuest(record) }
+                    .disabled(!desktop.canReturn(to: record))
                 Button(desktop.disconnectTitle, action: desktop.endSession).disabled(!desktop.canEndSession)
                 Divider()
             }
@@ -304,24 +309,31 @@ struct Manager: View {
                         Label(message, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     }
-                    if let active = desktop.runtime {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if active.id == record.id {
-                                Label("正在运行 · 已接通整个系统盘", systemImage: "play.circle.fill")
-                                    .font(.headline)
-                                Text("返回列表不会暂停虚拟机。手机仍须持续在线验证。")
-                            } else {
-                                Label("“\(active.settings.name)”正在运行", systemImage: "desktopcomputer")
-                                    .font(.headline).fixedSize(horizontal: false, vertical: true)
-                                Text("一次只能运行一个工作区。请先回到桌面，保存工作并在虚拟机中正常关机。")
-                            }
-                            Button("回到桌面", systemImage: "arrow.right.circle", action: desktop.returnToDesktop)
-                                .buttonStyle(.borderedProminent).controlSize(.large).disabled(!desktop.canReturn)
+                    if desktop.occupiedRecords.contains(record) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if desktop.isRunning(record) {
+                                Label("运行中", systemImage: "play.circle.fill").font(.headline)
+                                Button("回到桌面", systemImage: "arrow.right.circle") { desktop.returnToGuest(record) }
+                                    .buttonStyle(.borderedProminent).controlSize(.large)
+                                    .disabled(!desktop.canReturn(to: record))
+                            } else { ProgressView("正在结束会话…") }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     } else if record.isPhoneDisk {
-                        LaunchControls(desktop: desktop, record: record)
-                            .id(desktop.inputID).disabled(!desktop.canManage)
+                        if desktop.multipleGuests {
+                            Label("已有两台虚拟机运行，请先在其中一台内正常关机。", systemImage: "desktopcomputer")
+                        } else if let running = desktop.runtime, record.sharesDisk(with: running) {
+                            Label("该系统盘已在运行。", systemImage: "lock.fill")
+                        } else {
+                            if desktop.runtime != nil {
+                                Text((try? desktop.requireNewWork()) == nil
+                                     ? "请先在手机上切回在线授权。"
+                                     : "启动第二台需要手机单独批准。断开验证将同时锁定两台。")
+                                    .foregroundStyle(.secondary)
+                            }
+                            LaunchControls(desktop: desktop, record: record)
+                                .id(desktop.inputID).disabled(!desktop.canLaunch(record))
+                        }
                     } else {
                         HStack {
                             Button("在访达中显示工作区", systemImage: "folder") { desktop.reveal(record, disk: false) }
@@ -366,10 +378,12 @@ struct Manager: View {
 
     private func summary(_ record: MachineRecord) -> some View {
         let settings = record.settings
-        let running = desktop.runtime?.id == record.id
+        let running = desktop.isRunning(record)
         return VStack(alignment: .leading, spacing: 12) {
             summaryRow("系统盘", icon: record.isPhoneDisk ? "lock" : "internaldrive") {
-                if record.isPhoneDisk { Text(running ? "整卷已接通" : "已锁定") }
+                if record.isPhoneDisk {
+                    Text(running ? "整卷已接通" : desktop.occupiedRecords.contains(record) ? "正在关闭" : "已锁定")
+                }
                 else { Text(record.diskTitle).foregroundStyle(.orange) }
                 if let size = desktop.storage?[record.id] {
                     Text("· \(size.capacityText)").monospacedDigit().foregroundStyle(.secondary)
@@ -443,10 +457,12 @@ struct Manager: View {
 
 private struct ActiveDevices: View {
     @ObservedObject var access: WorkspaceAccess
+    let name: String?
 
     var body: some View {
         if access.sharedFolder != nil || access.attached != nil {
             HStack(spacing: 12) {
+                if let name { Text(verbatim: name).lineLimit(1).privacySensitive() }
                 if access.sharedFolder != nil {
                     Label("只读共享中", systemImage: "folder.badge.person.crop")
                     Button("停止共享", action: access.stopSharing).disabled(access.stoppingShare)
@@ -613,7 +629,7 @@ struct LaunchControls: View {
     }
 
     private func submit() {
-        guard desktop.canManage, desktop.selected == record else { return }
+        guard desktop.canLaunch(record) else { return }
         guard !quick || guestPassword == confirmation else {
             clearInputs()
             issue = "两次输入的客机登录密码不一致。"

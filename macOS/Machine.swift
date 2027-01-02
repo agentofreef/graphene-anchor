@@ -104,10 +104,6 @@ struct MachineSettings: Codable, Equatable {
         guard MachineStore.coreOptions.contains(cores), MachineStore.memoryOptions.contains(ramGiB) else {
             return "处理器或内存超出本机支持范围，请调整配置。"
         }
-        let needed = SnapshotBudget.minimumPhysical(for: memoryBytes)
-        if effectiveFreezePolicy == .snapshot && ProcessInfo.processInfo.physicalMemory < needed {
-            return "保存 \(ramGiB) GiB 快照至少需要 \(needed >> 30) GiB 宿主内存。请降低客机内存或选择立即停机。"
-        }
         return nil
     }
 
@@ -192,6 +188,14 @@ struct MachineRecord: Identifiable, Equatable {
     }
     var diskURL: URL {
         folder.appending(path: isPhoneDisk ? settings.phoneFormat.fileName : isEncrypted ? EncryptedDisk.fileName : "Disk.img")
+    }
+
+    func sharesDisk(with other: MachineRecord) -> Bool {
+        guard let volume = settings.phoneVolumeID, let peer = other.settings.phoneVolumeID,
+              volume.count == 32, peer.count == 32, let folderID = identity[folder],
+              let diskID = identity[diskURL], let peerFolder = other.identity[other.folder],
+              let peerDisk = other.identity[other.diskURL] else { return true }
+        return id == other.id || volume == peer || folderID == peerFolder || diskID == peerDisk
     }
 
     func matches(_ disk: PhoneDisk) -> Bool {

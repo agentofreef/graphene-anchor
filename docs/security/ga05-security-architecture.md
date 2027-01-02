@@ -276,7 +276,7 @@ Android 1.0.1（4），基线 `cbb8a0d` 加工作树，目标 API 36。审批层
 
 客机确认应用前重新读取预设。改名在客机中由系统请求管理员认证。工具安装交给客机终端，校验首次下载的 Homebrew 安装包摘要、签名和系统评估，依赖已安装的标准 Homebrew 及官方源。已有客机软件、后续依赖和第三方网络服务未作全面审计。可选的本地配置仅包含 [Apple 限制项](https://developer.apple.com/documentation/devicemanagement/restrictions)，没有 MDM 注册或证书。确认后已经写入客机、已交给终端或系统安装器的操作不能通过取消向导回滚。撤权继续按工作区冻结策略处理。
 
-**2027-01-02 验证。** T04、T05、T09、T11、T12 局部覆盖。运行 `macOS/Tests/` 下 SetupWizard、DeveloperTools、Personalization、VolumeBackup、SnapshotVolume、VMExchange、TransferWire、GuestSpaces、ManagerNavigation 的 run 脚本。使用合成配置、模拟软件安装以及隔离的 LinuxKit 客机，覆盖错帧拒绝、旧备份配置、新预设恢复、资源变化、冷启动及恢复后独立传递预设、只读共享、冻结时断开、键盘与手势回归。离屏 SwiftUI 试验检查了四步向导和隐私页面的明暗外观。独立静态复核后补充物理内存预检、快照内存预留顺序、版本限制、旧版签名包布局兼容及查看隐私文件前复核预设。开发签名包已通过嵌套签名和 USB 权限预检。未在用户 macOS 客机内执行改名、输入法添加、安装、壁纸切换或描述文件安装。未验证设备管理策略的实际效果。P0 仍不满足 S0。
+**2027-01-02 验证。** T04、T05、T09、T11、T12 局部覆盖。运行 `macOS/Tests/` 下 SetupWizard、DeveloperTools、Personalization、VolumeBackup、SnapshotVolume、VMExchange、TransferWire、GuestSpaces、ManagerNavigation 的 run 脚本。使用合成配置、模拟软件安装以及隔离的 LinuxKit 客机，覆盖错帧拒绝、旧备份配置、新预设恢复、资源变化、冷启动及恢复后独立传递预设、只读共享、冻结时断开、键盘与手势回归。离屏 SwiftUI 试验检查了四步向导和隐私页面的明暗外观。该次独立静态复核后补充物理内存预检（自 Mac 构建 12 起取消）、快照内存卷准备顺序、版本限制、旧版签名包布局兼容及查看隐私文件前复核预设。开发签名包已通过嵌套签名和 USB 权限预检。未在用户 macOS 客机内执行改名、输入法添加、安装、壁纸切换或描述文件安装。未验证设备管理策略的实际效果。P0 仍不满足 S0。
 
 ### 工作区监测与标题栏（macOS 1.0.1 build 8）
 

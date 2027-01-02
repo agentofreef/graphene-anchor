@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-renewal.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 # Keep the test extension in the same file as private PhoneSession only in this executable.
-cat ../../PhoneAuthorization.swift BackupTests.swift Tests.swift > "$stage/Authorization.swift"
+cat ../../PhoneAuthorization.swift BackupTests.swift ConcurrentTests.swift Tests.swift > "$stage/Authorization.swift"
 sources=(../../{Machine,WorkspaceSetup,EncryptedDisk,BlockBridge,VolatilePlatform,RuntimeGuard}.swift
          ../../Phone{BackupAuthorization,BlockLink,Continuation,CryptoIPC,Disk,MacInfo,Memory,Pairing,Power,Protocol,SnapshotArchive,SnapshotKey,Storage,TLS,VerificationStatus}.swift
          ../../CryptoService/{KeyChannel,SessionDisk}.swift)

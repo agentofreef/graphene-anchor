@@ -7,6 +7,7 @@ import AppKit
     }
 
     static func main() {
+        parallel()
         workspaceCreation()
         phoneReports()
         quitOrdering()
@@ -72,12 +73,14 @@ import AppKit
         precondition(request(selectable: false) == .busy)
         precondition(request(backup: true, selectable: false) == .backup)
         precondition(request(verification: .limited) == .limited)
+        precondition(request(verification: .limited).message?.contains("切回在线授权") == true)
         precondition(request(verification: .unavailable) == .verifyPhone)
         precondition(request(running: true, verification: .unavailable) == .verifyPhone)
         precondition(request(bound: false, running: true) == .verifyPhone)
         let limited = request(running: true, verification: .limited)
         precondition(limited == .running(limited: true))
         precondition(limited.message?.contains("限时后台验证") == true)
+        precondition(limited.message?.contains("切回在线授权") == true)
         precondition(limited.message?.contains("正常关机") == true)
         // A stale positive management check cannot override a newer restriction.
         precondition(request(running: true, manageable: true) == .running(limited: false))
