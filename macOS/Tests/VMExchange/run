@@ -44,7 +44,7 @@ stat -f 'guest.iso bytes=%z' guest.iso
 # the BlockStorage protocol required by VolatilePlatform. No NBD attachment.
 isolated timeout -k 5 180 xcrun swiftc -swift-version 5 -target arm64-apple-macosx15.0 \
     -parse-as-library -O -module-cache-path "$stage/modules" \
-    "$mac"/{PhoneMemory,BlockBridge,VolatilePlatform,SessionSnapshot,WorkspaceFolder,ManagerNavigation}.swift "$here/Bench.swift" -o bench
+    "$mac"/{PhoneMemory,BlockBridge,VolatilePlatform,SessionSnapshot,WorkspaceFolder,WorkspaceSetup,SetupService,GuestSample,GuestMonitorService,ManagerNavigation}.swift "$here/Bench.swift" -o bench
 cat > grants.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

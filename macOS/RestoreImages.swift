@@ -67,9 +67,9 @@ enum RestoreImages {
         }
         let image = try await VZMacOSRestoreImage.image(from: source)
         guard let requirements = image.mostFeaturefulSupportedConfiguration,
-              requirements.minimumSupportedCPUCount <= MachineStore.guestCPUCount,
+              requirements.minimumSupportedCPUCount <= (MachineStore.coreOptions.max() ?? 0),
               requirements.minimumSupportedMemorySize <= MachineStore.guestMemorySize else {
-            throw LabError("这份 macOS 恢复镜像不支持本机的 \(MachineStore.guestCPUCount) 核、\(MachineStore.guestMemoryGiB) GiB 工作区配置。")
+            throw LabError("这份 macOS 恢复镜像不支持本机可用的工作区配置。")
         }
         try Task.checkCancellation()
         let version = image.operatingSystemVersion

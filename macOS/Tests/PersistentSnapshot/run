@@ -41,7 +41,7 @@ chmod 755 root/init
 isolated timeout -k 5 30 hdiutil makehybrid -quiet -iso -o workload.iso root
 chmod 400 workload.iso
 
-sources=("$mac"/{PhoneMemory,BlockBridge,VolatilePlatform,SessionSnapshot,PhoneSnapshotArchive}.swift)
+sources=("$mac"/{PhoneMemory,BlockBridge,VolatilePlatform,SessionSnapshot,WorkspaceSetup,PhoneSnapshotArchive}.swift)
 isolated shasum -a 256 "$mac/PhoneSnapshotArchive.swift" | awk '{print "PhoneSnapshotArchive SHA256=" $1}'
 isolated timeout -k 5 180 xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 \
     -parse-as-library -O -module-cache-path "$stage/modules" \

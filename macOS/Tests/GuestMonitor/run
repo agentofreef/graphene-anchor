@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-guest-monitor.XXXXXXXX")
+trap 'rm -r "$stage"' EXIT
+# Keep the real packet and client. Supply a local socket pair instead of a VM.
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -D GUEST_MONITOR_TESTS \
+    ../../GuestSample.swift ../../GuestTransfer/MonitorApp.swift Tests.swift -o "$stage/tests"
+HOME="$stage" CFFIXED_USER_HOME="$stage" "$stage/tests"

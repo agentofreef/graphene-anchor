@@ -74,7 +74,8 @@ private struct Tests {
 
         func install(_ store: MachineStore) throws -> MachineRecord {
             let settings = try MachineSettings(name: "Synthetic workspace", sharedNetwork: false,
-                                               clock: .twentyFour, freezePolicy: .snapshot).newPhoneVolume(for: pin)
+                                               clock: .twentyFour, freezePolicy: .snapshot,
+                                               setup: WorkspaceSetup(), cpuCount: 4, memoryGiB: 8).newPhoneVolume(for: pin)
             let folder = store.bundle
             try require(mkdir(folder.path, 0o700) == 0)
             try JSONEncoder().encode(settings).write(to: folder.appending(path: "Settings.json"))
@@ -89,6 +90,35 @@ private struct Tests {
             try handle.close()
             return try store.machines()[0]
         }
+
+        struct LegacyMetadata: Codable {
+            let settings: MachineSettings
+            let pendingFirstBoot: Bool
+        }
+        let legacySettings = try MachineSettings().newPhoneVolume(for: pin)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let legacy = try encoder.encode(LegacyMetadata(settings: legacySettings, pendingFirstBoot: true))
+        let legacyConfig = try VolumeBackupPlan.Config.parse(legacy)
+        try require(legacyConfig.settings.cores == 8 && legacyConfig.settings.ramGiB == 16 &&
+                    legacyConfig.settings.setup == nil && legacyConfig.settings.loginName == "lab")
+        var updated = legacySettings
+        updated.setup = WorkspaceSetup()
+        updated.cpuCount = 6
+        updated.memoryGiB = 12
+        let modern = try VolumeBackupPlan.Config(settings: updated, pendingFirstBoot: true).encoded()
+        let modernConfig = try VolumeBackupPlan.Config.parse(modern)
+        try require(modernConfig.settings == updated && modernConfig.settings.loginName == "user")
+        let missingVersion = try encoder.encode(LegacyMetadata(settings: updated, pendingFirstBoot: true))
+        try rejects { try VolumeBackupPlan.Config.parse(missingVersion) }
+        let unknown = String(decoding: modern, as: UTF8.self).replacingOccurrences(of: "\"settingsVersion\":2", with: "\"settingsVersion\":3")
+        try rejects { try VolumeBackupPlan.Config.parse(Data(unknown.utf8)) }
+        updated.cpuCount = 0
+        try rejects { try updated.validateResources() }
+        updated.cpuCount = 4
+        updated.memoryGiB = -1
+        try rejects { try updated.validateResources() }
+        print("PASS legacy backup metadata, wizard schema, CPU and memory validation")
 
         let original = try store("source")
         let target = try store("target")
@@ -507,6 +537,7 @@ private struct Tests {
         print("PASS published export and restore survive sync or reload failure")
         let restored = try restore().execute(metadata: plain, check: {}, progress: { _ in }, publish: { try $0() })!
         try require(restored.settings.phoneVolumeID == record.settings.phoneVolumeID)
+        try require(restored.settings.setup == WorkspaceSetup() && restored.settings.cores == 4 && restored.settings.ramGiB == 8)
         try require(restored.settings.name != other.settings.name && restored.settings.clock == .twentyFour)
         try require(ColdVolume.isEligible(restored, identity: identity))
         try require(try target.storage(for: restored).allocatedBytes < 2 << 20)

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-setup.XXXXXXXX")
+trap 'rm -r "$stage"' EXIT
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+    ../../WorkspaceSetup.swift Tests.swift -o "$stage/tests"
+"$stage/tests"
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+    ../../WorkspaceSetup.swift ../../GuestTransfer/{GuestSocket,DeveloperTools,SetupClient}.swift ClientTests.swift -o "$stage/client"
+"$stage/client"

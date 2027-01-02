@@ -1,0 +1,61 @@
+#!/bin/bash -p
+set -eu
+cmd=${0##*/}
+base=${HOME%/Users/tester}
+prefix="$base/opt/homebrew"
+mode=$(<"$HOME/mode")
+if [[ $cmd != id ]] && ( : >&4 ) 2>/dev/null; then echo "unexpected progress descriptor" >> "$HOME/fd-leak"; exit 88; fi
+echo "$cmd $*" >> "$HOME/calls"
+case "$cmd" in
+  id) echo tester ;;
+  uname) if [[ $mode == intel ]]; then echo x86_64; else echo arm64; fi ;;
+  sw_vers) if [[ $mode == old ]]; then echo 14.7.4; else echo 15.0; fi ;;
+  sysctl)
+    if [[ $mode == host ]]; then echo Mac15,3; else echo VirtualMac2,1; fi
+    [[ $mode != modelError ]] ;;
+  xcode-select|xcrun)
+    if [[ "$*" == --install ]]; then [[ $mode != cltFailed ]]
+    else [[ $mode != clt && $mode != cltFailed ]]; fi ;;
+  curl)
+    [[ $mode != offline && "$1" == -q && "${!#}" == https://github.com/Homebrew/brew/releases/download/7.0.25/Homebrew.pkg ]] || exit 2
+    echo fake > Homebrew.pkg ;;
+  shasum)
+    if [[ $mode == corrupt ]]; then echo bad; else
+      echo 'a72222abac4d88e481b2e76cecf946424969d68c81afeb4369225f1327f2fb54  Homebrew.pkg'
+    fi
+    [[ $mode != hashError ]] ;;
+  pkgutil)
+    [[ $mode != unsigned ]] || exit 1
+    if [[ $mode == wrongTeam ]]; then echo '    1. Developer ID Installer: Other (927JGANW46)'; else
+      echo '    1. Developer ID Installer: Patrick Linnane (927JGANW46)'
+    fi ;;
+  spctl) [[ $mode != untrusted ]] ;;
+  open)
+    [[ "$*" == "-W -n -a /System/Library/CoreServices/Installer.app "* ]] || exit 1
+    [[ $mode != cancel ]] || exit 0
+    /bin/mv "$base/prepared" "$prefix" ;;
+  git)
+    [[ "$*" == "-C $prefix config --local --no-includes --get-all remote.origin.url" ]] || exit 1
+    case "$mode" in
+      origin) echo https://example.invalid ;;
+      existing) echo https://github.com/Homebrew/brew.git ;;
+      *) echo https://github.com/Homebrew/brew ;;
+    esac ;;
+  brew)
+    [[ $HOMEBREW_NO_ANALYTICS == 1 && $HOMEBREW_NO_INSECURE_REDIRECT == 1 &&
+       $HOMEBREW_ALLOWED_TAPS == "homebrew/core homebrew/cask" && -z ${HOMEBREW_API_DOMAIN:-} ]] || exit 1
+    case $1 in
+      --prefix) echo "$prefix"; [[ $mode != prefixError ]] ;;
+      install) [[ $mode != failed ]] ;;
+      list) [[ $mode != missingCask ]] ;;
+      *) exit 1 ;;
+    esac ;;
+  node)
+    [[ $1 == -p ]] || exit 1
+    if [[ $mode == nonLTS ]]; then echo false; else echo 24; fi ;;
+  npm) [[ $mode != npmFailed && $1 == --version && $PATH == "$prefix/opt/node@24/bin:"* ]] ;;
+  python3)
+    [[ "$*" == "-I -S --version" ]] || exit 1
+    if [[ $mode == wrongPython ]]; then echo "Python 3.13.0"; else echo "Python 3.14.11"; fi ;;
+  *) exit 1 ;;
+esac

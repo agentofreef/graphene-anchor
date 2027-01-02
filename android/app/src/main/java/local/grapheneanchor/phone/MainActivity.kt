@@ -73,7 +73,8 @@ class MainActivity : Activity() {
         navigation = PhoneNavigation(this) { destination -> if (inForeground()) panel.navigate(destination) }
         panel = ApprovalView(this, { server?.selectLogin(it) }, { server?.cancelWaiting(it) == true },
             ::retryConnection, ::manualEnrollment, ::scanMac,
-            ::forget, ::lockAll, ::startBackground, { service?.stopCountdown(it) }, ::continueVerification,
+            ::forget, ::lockAll, ::startBackground, { service?.stopCountdown(it) },
+            { service?.terminateBackground(it) }, ::continueVerification,
             navigation, ::openSetup, ::accessAlias, ::dismissName)
         setContentView(panel.root)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
@@ -186,6 +187,7 @@ class MainActivity : Activity() {
                 details
             )
             SetupAction.BACKGROUND, SetupAction.NEARBY, SetupAction.NEARBY_SETTINGS -> listOf(details)
+            SetupAction.PHONE_LOCK -> listOf(PhoneLock.request(this), Intent(Settings.ACTION_SECURITY_SETTINGS))
             SetupAction.BLUETOOTH_SETTINGS -> listOf(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
             SetupAction.BATTERY -> buildList {
                 if (batteryExempt(this@MainActivity) == false) {
@@ -244,6 +246,7 @@ class MainActivity : Activity() {
         }
         if (runtime.requiresContinue) {
             panel.render(emptyList(), null, null, emptyMap(), backgroundExpired = true,
+                backgroundProblem = if (runtime.lockFailed) getString(R.string.phone_lock_failed) else null,
                 revocationFailed = runtime.registry.revocationFailed())
             return
         }

@@ -39,7 +39,7 @@ private final class Guest {
     private let input = Pipe()
     private let output = Pipe()
 
-    init(stage: URL, share: URL, id: VZGenericMachineIdentifier) throws {
+    init(stage: URL, share: URL, id: VZGenericMachineIdentifier, withMonitor: Bool) throws {
         let config = VZVirtualMachineConfiguration()
         config.cpuCount = 1
         config.memorySize = MachineStore.guestMemorySize
@@ -61,7 +61,11 @@ private final class Guest {
         gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
         config.graphicsDevices = [gpu]
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: tag)
-        fs.share = VZMultipleDirectoryShare(directories: [WorkspaceFolder.helper: VZSharedDirectory(url: share, readOnly: true)])
+        // Simulate a saved session created before the monitor was bundled.
+        var utilities = [WorkspaceFolder.helper: VZSharedDirectory(url: share, readOnly: true),
+                         WorkspaceFolder.setupHelper: VZSharedDirectory(url: share, readOnly: true)]
+        if withMonitor { utilities[WorkspaceFolder.monitorHelper] = VZSharedDirectory(url: share, readOnly: true) }
+        fs.share = VZMultipleDirectoryShare(directories: utilities)
         config.directorySharingDevices = [fs]
         config.usbControllers = [VZXHCIControllerConfiguration()]
         try config.validate()
@@ -130,7 +134,9 @@ private final class Guest {
         guard vm.state == .running, vm.networkDevices.isEmpty, vm.usbControllers.count == 1,
               let xhci = vm.usbControllers.first as? VZXHCIController, xhci.usbDevices.isEmpty,
               let fs = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice, fs.tag == tag,
-              let share = fs.share as? VZMultipleDirectoryShare, share.directories.count == 1,
+              let share = fs.share as? VZMultipleDirectoryShare, share.directories.count == (round == 1 ? 2 : 3),
+              round == 1 || share.directories[WorkspaceFolder.monitorHelper]?.isReadOnly == true,
+              share.directories[WorkspaceFolder.setupHelper]?.isReadOnly == true,
               share.directories[WorkspaceFolder.helper]?.isReadOnly == true,
               let device = vm.socketDevices.first as? VZVirtioSocketDevice else { throw LabError("live devices") }
         let receiver = Receiver()
@@ -142,6 +148,26 @@ private final class Guest {
             listener.delegate = nil
             receiver.accepted?.close()
         }
+        let setup = SetupService(device: device, queue: .main,
+                                 offer: SetupOffer(plan: WorkspaceSetup(tools: [.zed]), network: false),
+                                 allowed: { true })
+        var readings: [GuestReading] = []
+        let monitor = GuestMonitorService(device: device, queue: .main, memory: MachineStore.guestMemorySize,
+                                          allowed: { true }, receive: { readings.append($0) })
+        try command("M")
+        try await expect("METRICS")
+        monitor.stop()
+        guard readings.count == 2, readings[0].sample.cpuPermille == 500,
+              readings[0].sample.usedBytes == 268435456, readings[0].up == nil,
+              readings[1].sample.receivedBytes == 4096, readings[1].sample.sentBytes == 2048,
+              readings[1].up != nil, readings[1].down == readings[1].up.map({ $0 * 2 }) else {
+            throw LabError("unexpected guest metrics")
+        }
+        print("Metrics: two independent samples and ACKs, download/upload verified")
+        try command("P")
+        try await expect("SETUP")
+        setup.stop()
+        print("Setup choices delivered independently, closing setup listener")
         try command("T")
         try await expect("CONNECTED")
         guard let connection = receiver.accepted else { throw LabError("missing accepted connection") }
@@ -299,7 +325,7 @@ private enum Bench {
         })
         try payload.write(to: file, options: .withoutOverwriting)
         phase = "round \(round) configuration"
-        let guest = try Guest(stage: stage, share: share, id: id)
+        let guest = try Guest(stage: stage, share: share, id: id, withMonitor: round == 2)
         let vm = guest.vm
         guard vm.state == .stopped else { throw LabError("new VM") }
         do {

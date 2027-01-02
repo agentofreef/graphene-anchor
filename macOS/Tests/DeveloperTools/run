@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d /private/tmp/GADevTestsXXXXXXXX)
+trap 'rm -r "$stage"' EXIT
+export HOME="$stage" CFFIXED_USER_HOME="$stage" TMPDIR="$stage" PATH=/usr/bin:/bin:/usr/sbin:/sbin
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+  -module-cache-path "$stage/cache" ../../WorkspaceSetup.swift ../../GuestTransfer/DeveloperTools.swift Tests.swift -o "$stage/tests"
+( cd "$stage" && ./tests )
+/usr/bin/python3 -I simulate.py "$stage"

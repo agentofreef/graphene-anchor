@@ -112,6 +112,9 @@ internal class PhoneNavigation(private val context: Context, private val navigat
         return root
     }
 
+    val appVersion: String
+        get() = context.getString(R.string.app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+
     fun addBrand(container: LinearLayout, heading: Boolean = false) {
         val row = if (container.orientation == LinearLayout.HORIZONTAL) container else LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -132,7 +135,7 @@ internal class PhoneNavigation(private val context: Context, private val navigat
                 }
             })
             addView(TextView(context).apply {
-                text = context.getString(R.string.app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+                text = appVersion
                 textSize = 12f
                 includeFontPadding = false
                 setTextColor(Color.rgb(82, 82, 82))

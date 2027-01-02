@@ -4,6 +4,7 @@
 #include <linux/vm_sockets.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <termios.h>
@@ -35,9 +36,9 @@ static uint8_t pattern(unsigned round, size_t offset) {
     return (uint8_t)(round * 71 + offset * 37 + (offset >> 8) + (offset >> 16));
 }
 
-static int connect_host(int expect_refusal) {
+static int connect_port(int expect_refusal, unsigned port) {
     struct sockaddr_vm host = {
-        .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = 53931
+        .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = port
     };
     int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (fd < 0) fail_errno("socket AF_VSOCK");
@@ -53,8 +54,34 @@ static int connect_host(int expect_refusal) {
 }
 
 static void exchange(unsigned round) {
+    command('M');
+    for (int i = 0; i < 2; i++) {
+        unsigned char sample[40] = { 'G', 'A', 'M', '1', 1, 244, 1, 0 };
+        sample[12] = 16;
+        sample[20] = 32;
+        sample[30] = i * 16;
+        sample[38] = i * 8;
+        int metrics = connect_port(0, 53933);
+        unsigned char ack = 0;
+        if (send(metrics, sample, sizeof(sample), MSG_NOSIGNAL) != sizeof(sample) ||
+            shutdown(metrics, SHUT_WR) || recv(metrics, &ack, 1, 0) != 1 || ack != 1 ||
+            recv(metrics, &ack, 1, 0) != 0) fail("metrics receipt");
+        close(metrics);
+        if (!i) usleep(1000000);
+    }
+    puts("VMX METRICS");
+    command('P');
+    connect_port(1, 53933);
+    int setup = connect_port(0, 53932);
+    const unsigned char expected[] = { 'G', 'A', 'S', '1', 2, 0, 4, 3 };
+    unsigned char choices[sizeof(expected)];
+    if (recv(setup, choices, sizeof(choices), MSG_WAITALL) != sizeof(choices) ||
+        memcmp(expected, choices, sizeof(choices))) fail("setup choices");
+    close(setup);
+    puts("VMX SETUP");
     command('T');
-    int fd = connect_host(0);
+    connect_port(1, 53932);
+    int fd = connect_port(0, 53931);
     puts("VMX CONNECTED");
     for (size_t i = 0; i < sizeof(payload);) {
         ssize_t n = recv(fd, payload + i, sizeof(payload) - i, 0);
@@ -86,7 +113,7 @@ static void exchange(unsigned round) {
     if (send(fd, "!", 1, MSG_NOSIGNAL) != -1) fail("send succeeded after close");
     if (errno != EPIPE && errno != ENOTCONN && errno != ECONNRESET) fail_errno("send after close");
     close(fd);
-    connect_host(1);
+    connect_port(1, 53931);
     printf("VMX CLOSED %u\n", round);
 }
 
@@ -132,6 +159,11 @@ static void check_share(unsigned round) {
     close(fd);
     expect_denied(path, 0);
     expect_denied("/share/工作区文件传输.app/create.bin", O_CREAT | O_EXCL);
+    expect_denied("/share/工作区设置.app/create.bin", O_CREAT | O_EXCL);
+    if (round == 2) {
+        await_byte("/share/工作区监测.app/two.bin", pattern(round, 0));
+        expect_denied("/share/工作区监测.app/create.bin", O_CREAT | O_EXCL);
+    }
     if (open("/share/live", O_DIRECTORY | O_RDONLY) >= 0) fail("stale live directory");
     printf("VMX READONLY %u\n", round);
 
@@ -193,7 +225,7 @@ int main(void) {
     command('R');
     for (size_t i = 0; i < sizeof(payload); ++i)
         if (payload[i] != (uint8_t)~pattern(1, i)) fail("restored memory");
-    connect_host(1);
+    connect_port(1, 53931);
     puts("VMX RESTORED CLOSED");
     count_while_browsing(2);
     exchange(2);

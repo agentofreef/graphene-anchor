@@ -53,7 +53,7 @@ if [[ $mode == snapshot-check ]]; then
     fi
     stage=$(mktemp -d /private/tmp/AnchorSnapshotCheck.XXXXXXXX)
     trap 'rm -f "$stage/snapshot-check"; rmdir "$stage"' EXIT
-    sources=("$here"/{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,SessionSnapshot,SnapshotDiagnostics}.swift)
+    sources=("$here"/{Machine,WorkspaceSetup,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,SessionSnapshot,SnapshotDiagnostics}.swift)
     xcrun swiftc "${flags[@]}" -D LAB_INSTALLER -D LAB_SNAPSHOT_CHECK "${sources[@]}" -o "$stage/snapshot-check"
     codesign -f -s - --options runtime --identifier local.grapheneanchor.snapshot-check "$stage/snapshot-check"
     verify_code "$stage/snapshot-check" 'identifier "local.grapheneanchor.snapshot-check"' ''
@@ -104,13 +104,13 @@ fi
 if [[ $mode == backup-exchange-test ]]; then
     [[ $# == 3 && ${GA_SIMULATOR_MEMORY_SIGNING:-} == 1 ]] || exit 2
     name=InstallLab
-    sources=("$here"/{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,VolumeBackup,VolumeBackupFiles,BackupLifecycle,BackupJob}.swift
+    sources=("$here"/{Machine,WorkspaceSetup,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard,VolumeBackup,VolumeBackupFiles,BackupLifecycle,BackupJob}.swift
              "$here/Tests/BackupExchange/Fixture.swift")
     flags+=(-D LAB_INSTALLER -D LAB_VOLUME_BACKUP_TESTS)
     shift
 elif [[ $mode == install ]]; then
     name=InstallLab
-    sources=("$here"/{Machine,EncryptedDisk,Installer,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift)
+    sources=("$here"/{Machine,WorkspaceSetup,EncryptedDisk,Installer,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift)
     flags+=(-D LAB_INSTALLER)
     shift
 else
@@ -158,6 +158,13 @@ fi
 xpc=Contents/XPCServices/GrapheneAnchorCrypto.xpc
 guest=Contents/Resources/GuestTransfer.app
 guestSrc="$here/GuestTransfer"
+monitor=Contents/Resources/WorkspaceMonitor.app
+monitorSources=("$here/GuestSample.swift" "$guestSrc"/{GuestSocket,GuestSampler,MonitorApp}.swift)
+monitorRequirement='identifier "local.grapheneanchor.WorkspaceMonitor" and info[CFBundleExecutable] = "WorkspaceMonitor"'
+setup=Contents/Resources/WorkspaceSetup.app
+setupLogo="$here/../assets/branding/logo-dark.svg"
+setupSources=("$here/AppVersion.swift" "$here/WorkspaceSetup.swift" "$guestSrc"/{GuestSocket,SetupClient,SetupApp,DeveloperTools,Personalization}.swift)
+setupRequirement='identifier "local.grapheneanchor.WorkspaceSetup" and info[CFBundleExecutable] = "WorkspaceSetup"'
 guestRequirement='identifier "local.grapheneanchor.GuestTransfer" and info[CFBundleExecutable] = "GuestTransfer"'
 bind_service_hash() {
     local hash
@@ -177,13 +184,24 @@ verify_layout() {
     local dirs=(Contents Contents/MacOS Contents/Resources Contents/_CodeSignature)
     local files=(Contents/Info.plist "Contents/MacOS/$name" Contents/Resources/AppIcon.icns Contents/_CodeSignature/CodeResources)
     if [[ -n $usbProfile ]]; then files+=(Contents/embedded.provisionprofile); fi
-    if [[ $layout == current || $layout == preTransfer ]]; then
+    if [[ $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup || $layout == preTransfer ]]; then
         dirs+=(Contents/XPCServices "$xpc" "$xpc/Contents" "$xpc/Contents"/{MacOS,_CodeSignature})
         files+=("$xpc/Contents/Info.plist" "$xpc/Contents/MacOS/GrapheneAnchorCrypto" "$xpc/Contents/_CodeSignature/CodeResources")
     fi
-    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
         dirs+=("$guest" "$guest/Contents" "$guest/Contents"/{MacOS,_CodeSignature})
         files+=("$guest/Contents/Info.plist" "$guest/Contents/MacOS/GuestTransfer" "$guest/Contents/_CodeSignature/CodeResources")
+    fi
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy ) ]]; then
+        dirs+=("$setup" "$setup/Contents" "$setup/Contents"/{MacOS,Resources,_CodeSignature})
+        files+=("$setup/Contents/Info.plist" "$setup/Contents/MacOS/WorkspaceSetup" "$setup/Contents/_CodeSignature/CodeResources"
+                "$setup/Contents/Resources/AnchorMark.svg" "$setup/Contents/Resources/AppIcon.icns")
+        if [[ $layout != prePrivacy ]]; then files+=("$setup/Contents/Resources/PrivacyDefaults.mobileconfig"); fi
+    fi
+    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+        dirs+=("$monitor" "$monitor/Contents" "$monitor/Contents"/{MacOS,Resources,_CodeSignature})
+        files+=("$monitor/Contents/Info.plist" "$monitor/Contents/MacOS/WorkspaceMonitor"
+                "$monitor/Contents/_CodeSignature/CodeResources" "$monitor/Contents/Resources/AppIcon.icns")
     fi
     [[ -d $root && ! -L $root ]] || return 1
     for entry in "${dirs[@]}"; do
@@ -198,8 +216,14 @@ verify_layout() {
 
 verify_app() {
     local layout=${2:-current}
-    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy || $layout == preSetup ) ]]; then
         verify_code "$1/$guest" "$guestRequirement$signerRequirement" '' "$signatureFlags" || return 1
+    fi
+    if [[ $name == GrapheneAnchorLab && ( $layout == current || $layout == preMonitor || $layout == prePrivacy ) ]]; then
+        verify_code "$1/$setup" "$setupRequirement$signerRequirement" '' "$signatureFlags" || return 1
+    fi
+    if [[ $name == GrapheneAnchorLab && $layout == current ]]; then
+        verify_code "$1/$monitor" "$monitorRequirement$signerRequirement" '' "$signatureFlags" || return 1
     fi
     verify_layout "$1" "$layout" &&
         verify_code "$1/$xpc" "$serviceRequirement$signerRequirement" "$serviceGrants" "$signatureFlags" &&
@@ -211,7 +235,19 @@ verify_app() {
 verify_previous() {
     if [[ -e "$1/Contents/XPCServices" || -L "$1/Contents/XPCServices" ]]; then
         if [[ -e "$1/$guest" || -L "$1/$guest" ]]; then
-            verify_app "$1"
+            if [[ -e "$1/$setup" || -L "$1/$setup" ]]; then
+                if [[ -e "$1/$setup/Contents/Resources/PrivacyDefaults.mobileconfig" ]]; then
+                    if [[ -e "$1/$monitor" || -L "$1/$monitor" ]]; then
+                        verify_app "$1"
+                    else
+                        verify_app "$1" preMonitor
+                    fi
+                else
+                    verify_app "$1" prePrivacy
+                fi
+            else
+                verify_app "$1" preSetup
+            fi
         else
             verify_app "$1" preTransfer
         fi
@@ -224,7 +260,8 @@ verify_previous() {
 key=$({
     printf '%s\n' "$sdk" "$name"
     if [[ $name == GrapheneAnchorLab ]]; then
-        shasum -a 256 "$guestSrc/Guest.swift" "$guestSrc/Info.plist" || exit 1
+        shasum -a 256 "$guestSrc/MonitorInfo.plist" "${monitorSources[@]}" || exit 1
+        shasum -a 256 "$guestSrc/Guest.swift" "$guestSrc/Info.plist" "$setupLogo" "$guestSrc/PrivacyDefaults.plist" "$guestSrc/SetupInfo.plist" "${setupSources[@]}" || exit 1
     fi
     shasum -a 256 "$here/lab" "$here/Resources/AppIcon.icns" "$service/Info.plist" "${sources[@]}" "${serviceSources[@]}" || exit 1
     shasum -a 256 < "$info"
@@ -240,9 +277,31 @@ if [[ -n $usbProfile || ( ! -e "$build/$key" && ! -L "$build/$key" ) ]]; then
     if [[ $name == GrapheneAnchorLab ]]; then
         mkdir -p "$product/$guest/Contents/MacOS"
         cp -X "$guestSrc/Info.plist" "$product/$guest/Contents/Info.plist"
-        xcrun swiftc -O "${flags[@]}" "$here/TransferWire.swift" "$guestSrc/Guest.swift" -o "$product/$guest/Contents/MacOS/GuestTransfer"
+        xcrun swiftc -O "${flags[@]}" "$here/TransferWire.swift" "$guestSrc/GuestSocket.swift" "$guestSrc/Guest.swift" -o "$product/$guest/Contents/MacOS/GuestTransfer"
         codesign -f -s "$signer" --timestamp=none --options runtime "$product/$guest"
         bind_service_hash "$product/$guest" GrapheneAnchorGuestHash
+        mkdir -p "$product/$setup/Contents"/{MacOS,Resources}
+        # The guest setup screen identifies the same release as the Mac host.
+        setupInfo="$stage/SetupInfo.plist"
+        cp -X "$guestSrc/SetupInfo.plist" "$setupInfo"
+        for field in CFBundleShortVersionString CFBundleVersion; do
+            value=$(plutil -extract "$field" raw "$info")
+            [[ -n $value ]] || exit 1
+            plutil -replace "$field" -string "$value" "$setupInfo"
+        done
+        cp -X "$setupInfo" "$product/$setup/Contents/Info.plist"
+        cp -X "$guestSrc/PrivacyDefaults.plist" "$product/$setup/Contents/Resources/PrivacyDefaults.mobileconfig"
+        cp -X "$setupLogo" "$product/$setup/Contents/Resources/AnchorMark.svg"
+        cp -X "$here/Resources/AppIcon.icns" "$product/$setup/Contents/Resources/AppIcon.icns"
+        xcrun swiftc -O "${flags[@]}" "${setupSources[@]}" -o "$product/$setup/Contents/MacOS/WorkspaceSetup"
+        codesign -f -s "$signer" --timestamp=none --options runtime "$product/$setup"
+        bind_service_hash "$product/$setup" GrapheneAnchorSetupHash
+        mkdir -p "$product/$monitor/Contents"/{MacOS,Resources}
+        cp -X "$guestSrc/MonitorInfo.plist" "$product/$monitor/Contents/Info.plist"
+        cp -X "$here/Resources/AppIcon.icns" "$product/$monitor/Contents/Resources/AppIcon.icns"
+        xcrun swiftc -O "${flags[@]}" "${monitorSources[@]}" -o "$product/$monitor/Contents/MacOS/WorkspaceMonitor"
+        codesign -f -s "$signer" --timestamp=none --options runtime "$product/$monitor"
+        bind_service_hash "$product/$monitor" GrapheneAnchorMonitorHash
     fi
     xcrun swiftc -O "${serviceFlags[@]}" "${serviceSources[@]}" -o "$helper/Contents/MacOS/GrapheneAnchorCrypto"
     codesign -f -s "$signer" --timestamp=none --options runtime --entitlements "$serviceGrants" "$helper"
@@ -258,6 +317,10 @@ if [[ -n $usbProfile || ( ! -e "$build/$key" && ! -L "$build/$key" ) ]]; then
         cmp -s "$info" "$contents/Info.plist"
         cmp -s "$service/Info.plist" "$helper/Contents/Info.plist"
         cmp -s "$guestSrc/Info.plist" "$product/$guest/Contents/Info.plist"
+        cmp -s "$guestSrc/MonitorInfo.plist" "$product/$monitor/Contents/Info.plist"
+        cmp -s "$setupInfo" "$product/$setup/Contents/Info.plist"
+        cmp -s "$guestSrc/PrivacyDefaults.plist" "$product/$setup/Contents/Resources/PrivacyDefaults.mobileconfig"
+        cmp -s "$setupLogo" "$product/$setup/Contents/Resources/AnchorMark.svg"
         xcrun swift "$here/Tools/USBSigning.swift" status "$product"
         destination="$(mktemp -d "$build/usb.XXXXXXXX")/GrapheneAnchor Lab.app"
         mv "$product" "$destination"
@@ -267,7 +330,11 @@ if [[ -n $usbProfile || ( ! -e "$build/$key" && ! -L "$build/$key" ) ]]; then
     mv -n "$stage/$key" "$build/"
 else
     [[ ! -L "$build/$key" ]] && verify_layout "$cached" current || exit 1
-    if [[ $name == GrapheneAnchorLab ]]; then bind_service_hash "$cached/$guest" GrapheneAnchorGuestHash; fi
+    if [[ $name == GrapheneAnchorLab ]]; then
+        bind_service_hash "$cached/$guest" GrapheneAnchorGuestHash
+        bind_service_hash "$cached/$setup" GrapheneAnchorSetupHash
+        bind_service_hash "$cached/$monitor" GrapheneAnchorMonitorHash
+    fi
     bind_service_hash "$cached/$xpc"
 fi
 if [[ -L "$build/$key" ]] || ! verify_app "$cached" ||
@@ -282,12 +349,20 @@ if [[ $mode == p0-check && $# == 1 ]]; then
     for check in protocol-check guard-check vault-check memory-check; do
         "$binary" "$check"
     done
+    "$here/Tests/AppVersion/run"
+    "$here/Tests/SetupWizard/run"
+    "$here/Tests/Personalization/run"
+    "$here/Tests/DeveloperTools/run"
     "$here/Tests/PageCipher/run"
     "$here/Tests/SessionDisk/run"
     "$here/Tests/BlockBridge/run"
     "$here/Tests/Bluetooth/run"
     "$here/Tests/AuthorizationRenewal/run"
     "$here/Tests/ManagerNavigation/run"
+    "$here/Tests/GuestSpaces/run"
+    "$here/Tests/GuestSampler/run"
+    "$here/Tests/GuestMetrics/run"
+    "$here/Tests/GuestMonitor/run"
     "$here/Tests/BackupLifecycle/run"
     "$here/Tests/VolumeBackup/run"
     "$here/Tests/SnapshotArchive/run"

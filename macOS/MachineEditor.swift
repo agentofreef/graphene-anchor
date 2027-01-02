@@ -10,7 +10,8 @@ struct InstallationDraft {
     init(settings: MachineSettings, image: URL, phoneFingerprint: Data) {
         self.settings = MachineSettings(name: settings.name, sharedNetwork: settings.sharedNetwork,
                                         timeZoneID: settings.timeZoneID, clock: settings.clock, networkTime: settings.networkTime,
-                                        freezePolicy: settings.freezePolicy)
+                                        freezePolicy: settings.freezePolicy, setup: settings.setup,
+                                        cpuCount: settings.cpuCount, memoryGiB: settings.memoryGiB)
         self.image = image
         self.phoneFingerprint = phoneFingerprint
     }
@@ -118,6 +119,7 @@ struct MachineEditor: View {
     let target: MachineEditorTarget
     @State private var draft: MachineSettings
     @State private var image = ImageChoice.automatic
+    @State private var step = SetupStep.machine
     @State private var issue: String?
     @FocusState private var editingName: Bool
 
@@ -129,6 +131,9 @@ struct MachineEditor: View {
             initial = retry.settings
             _image = State(initialValue: .local(retry.image, retry.image.lastPathComponent))
         } else if target.creating {
+            initial.setup = WorkspaceSetup()
+            initial.cpuCount = MachineStore.coreOptions.last(where: { $0 <= MachineStore.guestCPUCount })
+            initial.memoryGiB = MachineStore.memoryOptions.last
             let base = initial.name
             var number = 2
             while desktop.records.contains(where: { $0.settings.name.caseInsensitiveCompare(initial.name) == .orderedSame }) {
@@ -141,7 +146,8 @@ struct MachineEditor: View {
 
     private var disabled: Bool {
         desktop.editorSubmission != nil || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-        (target.creating && image == .automatic)
+        (target.creating && image == .automatic) ||
+        (target.record?.hasSavedSnapshot != true && draft.resourceIssue != nil)
     }
 
     private var submitTitle: String {
@@ -208,87 +214,53 @@ struct MachineEditor: View {
                 }
             }
             .padding(36).frame(width: 460)
+        } else if target.creating {
+            SetupWizard(draft: $draft, step: $step, source: creationSource, options: systemOptions,
+                        ready: !disabled, submitting: desktop.editorSubmission != nil, issue: issue,
+                        submitTitle: submitTitle, cancel: { desktop.editor = nil }, submit: submit)
         } else {
             VStack(spacing: 0) {
-                Text(target.creating ? "新建工作区" : "重命名与设置")
+                Text("重命名与设置")
                     .font(.title2.bold())
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 22).padding(.vertical, 16)
                 Divider()
                 Form {
+                    TextField("名称", text: $draft.name).focused($editingName)
+                    systemOptions
                     Section {
-                        TextField("名称", text: $draft.name).focused($editingName)
-                        if target.creating { imageChoice }
-                    } footer: {
-                        if target.creating {
-                            if target.retry != nil {
-                                Text("已沿用上次设置。新系统盘需重新批准并安装。")
-                                    .foregroundStyle(.primary)
-                            }
-                            if image == .download {
-                                Text("将下载并保留 macOS 镜像，约数十 GB。")
-                            }
-                            Text("\(MachineStore.guestCPUCount) 核 · \(MachineStore.guestMemoryGiB) GiB 内存 · 64 GiB 系统盘")
-                        }
-                    }
-                    Section {
-                        Picker("冻结时", selection: Binding(
-                            get: { draft.effectiveFreezePolicy },
-                            set: { draft.freezePolicy = $0 }
-                        )) {
-                            ForEach(FreezePolicy.allCases, id: \.self) { policy in
-                                Text(policy.title)
-                            }
-                        }
-                        .pickerStyle(.radioGroup)
+                        Toggle("附带工作区设置工具", isOn: Binding(
+                            get: { draft.setup != nil },
+                            set: { draft.setup = $0 ? WorkspaceSetup() : nil }
+                        ))
                         .disabled(target.record?.hasSavedSnapshot == true)
                     } footer: {
-                        FreezePolicyNotice(policy: draft.effectiveFreezePolicy)
+                        Text("下次冷启动后，在客机中打开「工作区设置」并确认。更改预设不会卸载软件或覆盖已应用的设置。")
                     }
-                    Section {
-                        Picker("网络", selection: $draft.sharedNetwork) {
-                            Text("共享 Mac 网络").tag(true)
-                            Text("离线").tag(false)
+                    if let setup = Binding($draft.setup) {
+                        Group {
+                            DevelopmentOptions(plan: setup, network: draft.sharedNetwork)
+                            DesktopOptions(plan: setup)
                         }
                         .disabled(target.record?.hasSavedSnapshot == true)
-                        ZonePicker(selection: $draft.timeZoneID)
-                        Picker("时钟格式", selection: $draft.clock) {
-                            Text("跟随本机").tag(ClockStyle.system)
-                            Text("12 小时制").tag(ClockStyle.twelve)
-                            Text("24 小时制").tag(ClockStyle.twentyFour)
-                        }
-                        LabeledContent("时钟预览") {
-                            Text(draft.zone.identifier).foregroundStyle(.secondary)
-                            WorkspaceClock(settings: draft)
-                        }
-                        Picker("虚拟机自动校时", selection: $draft.networkTime) {
-                            Text("保留原设置").tag(nil as Bool?)
-                            Text("开启（需要网络）").tag(true as Bool?)
-                            Text("关闭").tag(false as Bool?)
-                        }
-                    } footer: {
-                        Text("要同步到虚拟机，请在「启动选项」里附带时间设置工具。")
                     }
                     Section {
-                        PhoneDiskInfo(format: target.creating ? .newVolumeDefault : draft.phoneFormat, volumeLabel: draft.volumeLabel)
-                        if target.creating { installationNotice }
+                        PhoneDiskInfo(format: draft.phoneFormat, volumeLabel: draft.volumeLabel)
                     }
                 }
                 .formStyle(.grouped)
                 .disabled(desktop.editorSubmission != nil)
                 Divider()
                 HStack {
-                    if !target.creating, desktop.editorSubmission != nil {
+                    if desktop.editorSubmission != nil {
                         ProgressView("正在验证安全机…").controlSize(.small)
-                    } else if let issue {
+                    } else if let issue = issue ?? draft.resourceIssue {
                         Text(issue).font(.callout).foregroundStyle(.red).lineLimit(3).help(issue)
-                    } else {
-                        Text("仅用可丢弃的测试数据").foregroundStyle(.secondary).font(.callout)
                     }
                     Spacer()
                     Button("取消") {
                         desktop.editorSubmission?.cancel()
                         desktop.editor = nil
-                    }.keyboardShortcut(.cancelAction).disabled(target.creating && desktop.editorSubmission != nil)
+                    }.keyboardShortcut(.cancelAction)
                     Button(submitTitle, action: submit)
                         .keyboardShortcut(.defaultAction).disabled(disabled)
                 }
@@ -296,6 +268,70 @@ struct MachineEditor: View {
             }
             .frame(width: 544, height: 580)
             .onAppear { editingName = true }
+        }
+    }
+
+    @ViewBuilder private var creationSource: some View {
+        imageChoice
+        if target.retry != nil {
+            Text("已沿用上次设置。新系统盘需重新批准并安装。").font(.callout)
+        }
+        if image == .download {
+            Text("将下载并保留 macOS 镜像，约数十 GB。").font(.callout)
+        }
+        Text(step == .review ? "\(draft.cores) 核 · \(draft.ramGiB) GiB 内存 · 64 GiB 系统盘" :
+             "64 GiB 加密系统盘 · 工作区设置工具需要 macOS 14 或以上")
+            .foregroundStyle(.secondary).font(.callout)
+    }
+
+    @ViewBuilder private var systemOptions: some View {
+        Section {
+            Picker("处理器", selection: Binding(get: { draft.cores }, set: { draft.cpuCount = $0 })) {
+                ForEach(MachineStore.coreOptions, id: \.self) { Text("\($0) 核").tag($0) }
+            }
+            Picker("内存", selection: Binding(get: { draft.ramGiB }, set: { draft.memoryGiB = $0 })) {
+                ForEach(MachineStore.memoryOptions, id: \.self) { Text("\($0) GiB").tag($0) }
+            }
+            Picker("冻结时", selection: Binding(
+                get: { draft.effectiveFreezePolicy },
+                set: { draft.freezePolicy = $0 }
+            )) {
+                ForEach(FreezePolicy.allCases, id: \.self) { policy in
+                    Text(policy.title)
+                }
+            }
+            .pickerStyle(.radioGroup)
+        } header: {
+            Text("硬件与冻结策略")
+        } footer: {
+            FreezePolicyNotice(policy: draft.effectiveFreezePolicy)
+        }
+        .disabled(target.record?.hasSavedSnapshot == true)
+        Section {
+            Picker("网络", selection: $draft.sharedNetwork) {
+                Text("共享 Mac 网络").tag(true)
+                Text("离线").tag(false)
+            }
+            .disabled(target.record?.hasSavedSnapshot == true)
+            DisclosureGroup("时区与时钟") {
+                ZonePicker(selection: $draft.timeZoneID)
+                Picker("时钟格式", selection: $draft.clock) {
+                    Text("跟随本机").tag(ClockStyle.system)
+                    Text("12 小时制").tag(ClockStyle.twelve)
+                    Text("24 小时制").tag(ClockStyle.twentyFour)
+                }
+                LabeledContent("时钟预览") {
+                    Text(draft.zone.identifier).foregroundStyle(.secondary)
+                    WorkspaceClock(settings: draft)
+                }
+                Picker("虚拟机自动校时", selection: $draft.networkTime) {
+                    Text("保留原设置").tag(nil as Bool?)
+                    Text("开启（需要网络）").tag(true as Bool?)
+                    Text("关闭").tag(false as Bool?)
+                }
+                Text("要同步到虚拟机，请在「启动选项」里附带时间设置工具。").font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -338,7 +374,7 @@ struct MachineEditor: View {
     }
 
     private func submit() {
-        guard !disabled else { return }
+        guard !disabled, !target.creating || step == .review else { return }
         let intent: PhoneContinuationGroup.PresenceIntent?
         do {
             if target.creating {

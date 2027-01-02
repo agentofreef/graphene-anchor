@@ -2,10 +2,26 @@ import AppKit
 import SwiftUI
 import Virtualization
 
+// Normal input stays on AppKit's native path. Account only for keys that
+// reach the VM view, never host shortcuts intercepted by menus or sheets.
+private final class GuestKeyboardDisplay: VZVirtualMachineView {
+    let keys = GuestFocusKeys()
+
+    private func remember(_ event: NSEvent) {
+        guard !capturesSystemKeys, virtualMachine != nil, window?.isKeyWindow == true,
+              event.window === window, !isHiddenOrHasHiddenAncestor else { return }
+        keys.noteDelivered(event.type, code: event.keyCode, flags: event.modifierFlags)
+    }
+
+    override func keyDown(with event: NSEvent) { remember(event); super.keyDown(with: event) }
+    override func keyUp(with event: NSEvent) { remember(event); super.keyUp(with: event) }
+    override func flagsChanged(with event: NSEvent) { remember(event); super.flagsChanged(with: event) }
+}
+
 private struct Screen: NSViewRepresentable {
-    let display: VZVirtualMachineView
-    func makeNSView(context: Context) -> VZVirtualMachineView { display }
-    func updateNSView(_ view: VZVirtualMachineView, context: Context) {}
+    let viewport: GuestViewport
+    func makeNSView(context: Context) -> GuestViewport { viewport }
+    func updateNSView(_ view: GuestViewport, context: Context) {}
 }
 
 private struct Panel: View {
@@ -48,9 +64,6 @@ private struct Panel: View {
 
     private var session: some View {
         VStack(spacing: 0) {
-            WorkspaceBar(desktop: desktop)
-                .id(desktop.workspaceVerificationID)
-            Divider()
             if let access = desktop.access, case .running = desktop.state {
                 WorkspaceAccessStatus(access: access)
             }
@@ -65,7 +78,8 @@ private struct Panel: View {
             }
             ZStack {
                 if case .running = desktop.state {
-                    Screen(display: desktop.display)
+                    Screen(viewport: desktop.viewport)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .onAppear(perform: desktop.focusDesktop)
                 } else {
                     Rectangle().fill(.background)
@@ -106,6 +120,9 @@ private struct Panel: View {
                 }
             } else {
                 ProgressView("正在启动或恢复 macOS…")
+            }
+            if desktop.showingSession && desktop.canEndSession {
+                Button(desktop.disconnectTitle, action: desktop.endSession).keyboardShortcut(.cancelAction)
             }
         case .freezing:
             ProgressView("正在冻结…")
@@ -224,12 +241,18 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     private var shortcutMonitor: Any?
     private weak var lockMenuItem: NSMenuItem?
     private weak var trackingMenu: NSMenu?
+    private var menuDepth = 0
+    private var responderObservation: NSKeyValueObservation?
+    private var focusKeys: GuestFocusKeys { display.keys }
+    @Published private var focusedSession: UUID?
+    var guestFocusEnabled: Bool { focusedSession == sessionID }
     @Published private(set) var inputID = UUID()
     @Published private(set) var storage: [URL: MachineStorage]?
     @Published private(set) var installation: InstallationPhase?
     @Published private var interruptedInstallation: InstallationDraft?
     @Published var editorSubmission: Task<Void, Never>?
     @Published var editor: MachineEditorTarget?
+    @Published var showCreationIssue = false
     @Published var removal: MachineRecord?
     @Published var tool: DesktopTool?
     @Published private(set) var bindingIssue: String?
@@ -237,14 +260,17 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     @Published private var matched: PhonePin?
     private let presence = PhoneAuthorization()
     private var bindingID = UUID()
-    let display = VZVirtualMachineView()
+    fileprivate let display = GuestKeyboardDisplay()
+    fileprivate lazy var viewport = GuestViewport(display: display)
+    let metrics = GuestMetrics()
+    private var spaceGesture = GuestSpaceGesture()
+    private let gesturePrompt = GuestControlPrompt()
     let preferQuickSetup: Bool
     fileprivate let store: MachineStore
     private var window: NSWindow!
     private var workspace: Workspace?
     private var phone = PhoneAuthorization()
     private var requestID: UUID?
-    fileprivate private(set) var workspaceVerificationID: UUID?
     private var disk: PhoneDisk?
     private var sessionSnapshot: SessionSnapshot?
     private var pendingCleanup: PlatformCleanupFailure?
@@ -254,6 +280,8 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     private var quitAfterClosing = false
     private var timeMedia: GuestTimeMedia?
     private var sessionID = UUID()
+    private var resumeFullScreen: UUID?
+    private var changingFullScreen = false
     private var probe: Probe?
     private var probeArguments: [String]?
     var hasTimeMedia: Bool { timeMedia != nil }
@@ -313,19 +341,24 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
 
     var canSelect: Bool { inLibrary && unobstructed }
 
-    var canBrowse: Bool {
+    var canControlDesktop: Bool {
         guard case .running = state else { return false }
         return navigation.page == .desktop && !probing && unobstructed && hasBinding
     }
 
-    var canReturn: Bool { runtime != nil && canSelect }
+    var canBrowse: Bool { canControlDesktop && !changingFullScreen }
+
+    var canReturn: Bool { runtime != nil && canSelect && !changingFullScreen }
 
     @objc func browseMachines() {
         guard canBrowse, let workspace else { return }
         guard workspace.canDisplay else { return clearBinding(nil) }
+        if guestFocusEnabled { endGuestFocus() }
         detachDisplay()
         sidebarVisible = true
-        _ = navigation.browse()
+        guard navigation.browse() else { return }
+        resumeFullScreen = window.styleMask.contains(.fullScreen) ? sessionID : nil
+        if resumeFullScreen != nil { window.toggleFullScreen(nil) }
     }
 
     @objc func returnToDesktop() {
@@ -341,8 +374,13 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             if !live { clearBinding(nil) }
             return
         }
+        showCreationIssue = false
         display.virtualMachine = workspace.machine
         display.isHidden = false
+        if case .userReturn = entry, resumeFullScreen == sessionID, !window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+        }
+        resumeFullScreen = nil
         focusDesktop()
     }
 
@@ -354,10 +392,18 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             guard hasBinding, workspace?.canDisplay == true else { return clearBinding(nil) }
             window.makeFirstResponder(display)
             updateLockEquivalent()
+            updateGuestCapture()
         }
     }
 
     private func detachDisplay() {
+        gesturePrompt.cancel()
+        // On revocation detach immediately. Never synthesize releases into an invalid guest.
+        spaceGesture.reset()
+        display.capturesSystemKeys = false
+        focusKeys.discard()
+        viewport.hidePad()
+        if focusedSession != nil { focusedSession = nil }
         display.isHidden = true
         window?.makeFirstResponder(nil)
         display.virtualMachine = nil
@@ -575,6 +621,8 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             report("操作已中断", phase: restoringSnapshot ? .restoring : .starting, for: runtime)
         }
         workspaceNotice = workspaceNotice?.afterLock()
+        resumeFullScreen = nil
+        showCreationIssue = false
         navigation.lock()
         detachDisplay()
         coldVolumes.removeAll()
@@ -684,9 +732,15 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             // read-only folder is attached to the live device for one session.
             let helper = try WorkspaceAccess.guestHelper()
             let share = VZVirtioFileSystemDeviceConfiguration(tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
-            share.share = VZMultipleDirectoryShare(directories: [
-                WorkspaceFolder.helper: VZSharedDirectory(url: helper, readOnly: true)
-            ])
+            var utilities = [
+                WorkspaceFolder.helper: VZSharedDirectory(url: helper, readOnly: true),
+                WorkspaceFolder.monitorHelper: VZSharedDirectory(url: try WorkspaceAccess.guestHelper(kind: .monitor), readOnly: true)
+            ]
+            if expected?.settings.setup != nil {
+                utilities[WorkspaceFolder.setupHelper] = VZSharedDirectory(
+                    url: try WorkspaceAccess.guestHelper(kind: .setup), readOnly: true)
+            }
+            share.share = VZMultipleDirectoryShare(directories: utilities)
             config.directorySharingDevices = [share]
             config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
             if #available(macOS 27.0, *) { config.usbControllers = [VZXHCIControllerConfiguration()] }
@@ -789,6 +843,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
         if probeArguments == nil {
             window.toolbarStyle = .unified
+            responderObservation = window.observe(\.firstResponder) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.updateGuestCapture() }
+            }
             installMenu()
             updateWindow()
             window.makeKeyAndOrderFront(nil)
@@ -861,8 +918,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         navigation.select(updated.first { $0.id == id }?.id ?? updated.first { $0.isPhoneDisk && $0.problem == nil }?.id ?? updated.first?.id)
     }
 
+    func applicationWillResignActive(_ notification: Notification) {
+        gesturePrompt.cancel()
+        pauseGuestCapture()
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         if matched != nil && !hasBinding { clearBinding("安全机身份或连接已更改。") }
+        if guestFocusEnabled { focusDesktop() }
         guard canManage else { return }
         do { try reloadLibrary() }
         catch { NSAlert(error: error).beginSheetModal(for: window) }
@@ -1043,6 +1106,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             try validateEdit()
             record = try store.save(settings, for: original, authorize: validateEdit)
         } else {
+            try settings.validateResources()
             if let draft = target.retry, draft.phoneFingerprint != matched.fingerprint { throw PhoneError.pairing }
             let creation = try settings.newPhoneVolume(for: matched)
             defer { installation = nil }
@@ -1113,11 +1177,12 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
         guard let pin = matched, try store.phonePinData() == pin.stored else { throw PhoneError.pairing }
         try record.settings.requirePhone(pin)
+        try record.settings.validateResources()
         let scope = try record.authorizationScope()
         var options: VZMacOSVirtualMachineStartOptions?
         if let guestPassword {
             guard supportsSetup(record) else { throw LabError("无法确认首次开机，请重新打开应用。") }
-            options = try MachineStore.quickStartOptions(password: guestPassword)
+            options = try MachineStore.quickStartOptions(password: guestPassword, settings: record.settings)
         }
         try requireNewWork()
         guard navigation.begin(record) else { throw PhoneError.order }
@@ -1142,7 +1207,6 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 guard link.permission == permission, link.phoneFingerprint == record.settings.phoneFingerprint else {
                     throw LabError("安全机或打开授权与 \(record.settings.phoneFormat.rawValue) 系统盘不符。")
                 }
-                workspaceVerificationID = request
                 openAuthorized(record, link: link, options: options, includeTimeTool: includeTimeTool, request: request)
             } catch {
                 phone.queue.sync { self.phone.reset() }
@@ -1177,6 +1241,15 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 try requireNewWork()
                 guard let epoch = PhonePower.shared.currentEpoch, let activePin = matched else { throw PhoneError.order }
                 let fingerprint = activePin.fingerprint
+                // A failed RAM reservation must not consume a clean shutdown stamp.
+                if record.settings.effectiveFreezePolicy == .snapshot {
+                    sessionSnapshot = try await Task.detached {
+                        try SessionSnapshot(memorySize: record.settings.memoryBytes)
+                    }.value
+                    try Task.checkCancellation()
+                    try requireNewWork()
+                    guard requestID == request else { throw PhoneError.order }
+                }
                 disk = try await Task.detached { [store] in
                     try store.requireCurrent(record)
                     try PhoneContinuationGroup.shared.requireNewWork(in: epoch, phone: fingerprint)
@@ -1195,10 +1268,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
                 guard let disk, record.matches(disk) else { throw PhoneError.order }
                 if record.settings.effectiveFreezePolicy == .snapshot {
                     try requireNewWork()
-                    let pending = try await Task.detached {
-                        try SessionSnapshot(memorySize: MachineStore.guestMemorySize)
-                    }.value
-                    sessionSnapshot = pending
+                    guard let pending = sessionSnapshot else { throw PhoneError.order }
                     try Task.checkCancellation()
                     try await Task.detached { [store] in
                         try store.requireCurrent(record)
@@ -1257,6 +1327,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     private func closeAccess() {
+        metrics.reading = nil
         access?.shutdown()
         access = nil
     }
@@ -1265,13 +1336,27 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         guard !probing, access == nil else { return }
         guard let epoch = PhonePower.shared.currentEpoch, let pin = matched, let disk else { throw PhoneError.order }
         let session = sessionID
+        let setup = runtime?.settings.setup.map { SetupOffer(plan: $0, network: runtime?.settings.sharedNetwork == true) }
         access = try WorkspaceAccess(workspace: workspace, window: window, pin: pin, volume: disk.id,
-                                     epoch: epoch, disk: phone, library: store.root, cleanup: folderCleanup) { [weak self, weak workspace] in
+                                     epoch: epoch, disk: phone, library: store.root, cleanup: folderCleanup,
+                                     setup: setup) { [weak self, weak workspace] in
             guard let self, let workspace, sessionID == session, self.workspace === workspace,
                   case .running = state, tool == nil, hasBinding else { return false }
             return true
         }
         try phone.workspaceRunning(volume: disk.id, epoch: epoch)
+        if let settings = runtime?.settings {
+            metrics.reading = nil
+            workspace.listenForMetrics(memory: settings.memoryBytes, epoch: epoch) { [weak self, weak workspace] reading in
+                guard let self, let workspace, self.workspace === workspace,
+                      sessionID == session, case .running = state, matched != nil,
+                      PhonePower.shared.accepts(epoch), reading.isCurrent(at: .now) else { return }
+                metrics.reading = reading
+            }
+        }
+        if let setup {
+            workspace.offerSetup(setup, epoch: epoch, fingerprint: pin.fingerprint)
+        }
     }
 
     private func show(_ next: LabState, record: MachineRecord?) {
@@ -1360,7 +1445,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         }
         if quitAfterClosing {
             NSApp.reply(toApplicationShouldTerminate: true)
-        } else if window.styleMask.contains(.fullScreen) {
+        } else if window.styleMask.contains(.fullScreen) && !changingFullScreen {
             window.toggleFullScreen(nil)
         }
     }
@@ -1573,26 +1658,49 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
 
     private func updateWindow() {
         guard let window, !probing else { return }
-        let library = navigation.page == .library && matched != nil && inLibrary
-        // AppKit may restore a hidden toolbar when the last sheet ends.
-        // Detach it outside the manager, including during global locking.
-        if library { managerToolbar.show(on: window, desktop: self) }
-        else if window.toolbar != nil { window.toolbar = nil }
-        // Keep names and paths out of the system Window menu and Dock.
-        if library { window.title = "工作区列表 — GrapheneAnchor" }
-        else if showingSession && navigation.page == .starting { window.title = "正在打开工作区 — GrapheneAnchor" }
-        else if showingSession { window.title = "虚拟机桌面 — GrapheneAnchor" }
-        else { window.title = "GrapheneAnchor" }
+        let visible: UUID?
+        if case .running = state, navigation.page == .desktop, runtime != nil, matched != nil {
+            visible = sessionID
+        } else { visible = nil }
+        // The system Window menu and Dock never receive the workspace name.
+        window.title = "GrapheneAnchor"
+        managerToolbar.show(on: window, desktop: self, session: visible)
+    }
+
+    func windowDidResize(_ notification: Notification) { managerToolbar.resize() }
+
+    func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        proposedOptions.subtracting(.autoHideToolbar)
+    }
+
+    func windowDidResignKey(_ notification: Notification) { pauseGuestCapture() }
+    func windowWillBeginSheet(_ notification: Notification) { pauseGuestCapture() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        gesturePrompt.resumeIfReady(on: window)
+        if guestFocusEnabled { focusDesktop() }
     }
 
     func windowDidEndSheet(_ notification: Notification) {
+        gesturePrompt.resumeIfReady(on: window)
         updateWindow()
         objectWillChange.send()
         focusDesktop()
     }
 
-    func windowDidEnterFullScreen(_ notification: Notification) { focusDesktop() }
-    func windowDidExitFullScreen(_ notification: Notification) { focusDesktop() }
+    func windowWillEnterFullScreen(_ notification: Notification) { changingFullScreen = true }
+    func windowWillExitFullScreen(_ notification: Notification) { changingFullScreen = true }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { finishScreenChange() }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { finishScreenChange() }
+    func windowDidEnterFullScreen(_ notification: Notification) { finishScreenChange() }
+    func windowDidExitFullScreen(_ notification: Notification) { finishScreenChange() }
+
+    private func finishScreenChange() {
+        changingFullScreen = false
+        updateWindow()
+        objectWillChange.send()
+        focusDesktop()
+    }
 
     @objc func toggleSidebar() {
         guard canSelect else { return }
@@ -1631,6 +1739,131 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         return responder === display || responder.isDescendant(of: display)
     }
 
+    // The choice belongs to one verified VM. Inactive windows temporarily release
+    // their input without turning off the user's choice or taking focus elsewhere.
+    @objc func toggleGestureControls() {
+        if guestFocusEnabled {
+            endGuestFocus()
+            focusDesktop()
+            return
+        }
+        guard canControlDesktop, NSApp.isActive, window.isKeyWindow,
+              let workspace, display.window === window, display.virtualMachine === workspace.machine,
+              !display.isHiddenOrHasHiddenAncestor, workspace.canDisplay else { return }
+        let session = sessionID
+        let alert = NSAlert()
+        alert.messageText = "显示手势控件？"
+        alert.informativeText = """
+        点左右箭头切换桌面，点中间打开调度中心。拖动圆点可移动，点减号可收起。
+
+        开启后，双指横滑切换虚拟机桌面。键盘快捷键（包括 ⌘Q、⌘W）会交给虚拟机。再次点「手势控件」即可关闭。
+        """
+        alert.addButton(withTitle: "开启")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        gesturePrompt.begin(alert, on: window) { [weak self, weak workspace] in
+            guard let self, sessionID == session, let workspace, self.workspace === workspace,
+                  canControlDesktop, NSApp.isActive, window.isKeyWindow,
+                  display.window === window, !display.isHiddenOrHasHiddenAncestor,
+                  display.virtualMachine === workspace.machine, workspace.canDisplay else { return }
+            defer { focusDesktop() }
+            spaceGesture.reset()
+            focusedSession = session
+            viewport.showPad { [weak self] direction in
+                guard let self, self.sessionID == session, self.guestFocusEnabled,
+                      self.menuDepth == 0, self.canControlDesktop else { return }
+                self.moveGuestSpace(direction)
+            }
+        }
+    }
+
+    private func endGuestFocus() {
+        viewport.hidePad()
+        pauseGuestCapture()
+        if focusedSession != nil { focusedSession = nil }
+    }
+
+    private func pauseGuestCapture() {
+        spaceGesture.reset()
+        viewport.pad?.cancelTracking()
+        // Menus and sheets may consume a release even before focus mode
+        // starts. End keys already delivered on the normal path as well.
+        guard display.capturesSystemKeys || focusKeys.hasPressedKeys else { return }
+        if display.capturesSystemKeys { display.capturesSystemKeys = false }
+        guard case .running = state, let workspace, display.virtualMachine === workspace.machine,
+              !display.isHiddenOrHasHiddenAncestor else { return focusKeys.discard() }
+        focusKeys.suspend(on: display, authorized: hasBinding && workspace.canDisplay)
+    }
+
+    private var guestCaptureReady: Bool {
+        guard guestFocusEnabled, case .running = state, navigation.page == .desktop,
+              !probing, menuDepth == 0, NSApp.isActive, guestOwnsInput, unobstructed,
+              !display.isHiddenOrHasHiddenAncestor, let workspace,
+              display.virtualMachine === workspace.machine else { return false }
+        return true
+    }
+
+    private func updateGuestCapture() {
+        guard guestCaptureReady else { return pauseGuestCapture() }
+        guard !display.capturesSystemKeys else { return }
+        guard hasBinding, workspace?.canDisplay == true else { return }
+        display.capturesSystemKeys = true
+        focusKeys.restoreModifiers(NSEvent.modifierFlags, on: display)
+    }
+
+    @objc func previousGuestSpace() { moveGuestSpace(.previous) }
+    @objc func nextGuestSpace() { moveGuestSpace(.next) }
+    @objc func guestOverview() { moveGuestSpace(.overview) }
+
+    private func moveGuestSpace(_ direction: GuestSpaceDirection, controlHeld: Bool = false) {
+        guard NSApp.isActive, let window, window.isKeyWindow, canControlDesktop,
+              let workspace, display.window === window, !display.isHiddenOrHasHiddenAncestor,
+              display.virtualMachine === workspace.machine else { return }
+        if !guestOwnsInput {
+            guard !controlHeld, window.makeFirstResponder(display) else { return }
+            updateLockEquivalent()
+        }
+        // Changing responders can run application code. Validate again before delivery.
+        if guestFocusEnabled {
+            updateGuestCapture()
+            guard guestCaptureReady, display.capturesSystemKeys else { return }
+        }
+        let modifiers = NSEvent.modifierFlags
+        guard guestOwnsInput, modifiers.contains(.control) == controlHeld,
+              self.workspace === workspace, display.virtualMachine === workspace.machine,
+              canControlDesktop, workspace.canDisplay else { return }
+        _ = GuestSpaceInput.send(direction, to: display, modifiers: modifiers) { key in
+            focusKeys.canSendArrow(key, controlHeld: controlHeld)
+        }
+    }
+
+    private func routeSpaceScroll(_ event: NSEvent) -> NSEvent? {
+        guard case .running = state, navigation.page == .desktop, !probing, unobstructed,
+              NSApp.isActive, let window, event.window === window, window.isKeyWindow,
+              display.window === window, !display.isHiddenOrHasHiddenAncestor else {
+            spaceGesture.reset()
+            return event
+        }
+        func containsPointer(_ view: NSView) -> Bool {
+            view.window === window && view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+        }
+        let surface: GuestSpaceGesture.Surface?
+        if viewport.overPad(event.locationInWindow) {
+            spaceGesture.reset()
+            return nil
+        }
+        if managerToolbar.contains(event.locationInWindow, in: window) { surface = .bar }
+        else if guestOwnsInput && containsPointer(display) { surface = .desktop }
+        else { surface = nil }
+        let focused = display.capturesSystemKeys && guestCaptureReady
+        switch spaceGesture.handle(event, over: surface, session: sessionID, focused: focused) {
+        case .pass: return event
+        case .consume: return nil
+        case .move(let direction):
+            moveGuestSpace(direction, controlHeld: event.modifierFlags.contains(.control))
+            return nil
+        }
+    }
+
     // AppKit tries menu equivalents after a local monitor passes a key through.
     // Update both paths before dispatch, including focus moves within the window.
     @discardableResult private func updateLockEquivalent() -> ManagerShortcuts {
@@ -1643,16 +1876,41 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     @objc private func menuBegan(_ notification: Notification) {
+        menuDepth += 1
+        pauseGuestCapture()
         trackingMenu = notification.object as? NSMenu
         updateLockEquivalent()
+    }
+
+    @objc private func menuEnded(_ notification: Notification) {
+        menuDepth = max(0, menuDepth - 1)
+        guard menuDepth == 0 else { return }
+        trackingMenu = nil
+        if guestFocusEnabled { focusDesktop() }
     }
 
     private func installMenu() {
         NotificationCenter.default.addObserver(self, selector: #selector(menuBegan(_:)),
                                                name: NSMenu.didBeginTrackingNotification, object: nil)
-        // Reserve only explicit host shortcuts ahead of guest and modal key handling.
-        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        NotificationCenter.default.addObserver(self, selector: #selector(menuEnded(_:)),
+                                               name: NSMenu.didEndTrackingNotification, object: nil)
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .scrollWheel]) { [weak self] event in
             guard let self else { return event }
+            if event.type == .scrollWheel { return self.routeSpaceScroll(event) }
+            if self.guestFocusEnabled && event.window === self.window && self.guestOwnsInput {
+                // Never fall through to a host menu equivalent while the guest owns the shortcut.
+                guard self.guestCaptureReady, self.display.capturesSystemKeys else { return nil }
+                // Presence revalidates the stored pin at each proof. Check both
+                // live sessions here without doing filesystem I/O for each key.
+                guard self.matched != nil, self.presence.queue.sync(execute: { self.presence.isValid }),
+                      self.workspace?.canDisplay == true else {
+                    self.clearBinding(nil)
+                    return nil
+                }
+                _ = self.focusKeys.route(event, to: self.display)
+                return nil
+            }
+            guard event.type == .keyDown else { return event }
             let shortcuts = self.updateLockEquivalent()
             switch shortcuts.command(event.charactersIgnoringModifiers, modifiers: event.modifierFlags) {
             case .lock:
@@ -1688,7 +1946,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
             item.keyEquivalentModifierMask = [.command, .control]
         }
         machines.addItem(.separator())
-        machines.addItem(withTitle: "新建工作区…", action: #selector(createMachine), keyEquivalent: "n").target = self
+        machines.addItem(withTitle: "新建工作区…", action: #selector(requestCreation), keyEquivalent: "n").target = self
         machines.addItem(withTitle: "重命名与设置…", action: #selector(editMachine), keyEquivalent: ",").target = self
         machines.addItem(withTitle: "在访达中显示系统盘", action: #selector(revealSelectedDisk), keyEquivalent: "r").target = self
         machines.addItem(withTitle: "加密文件…", action: #selector(openVault), keyEquivalent: "").target = self
@@ -1707,6 +1965,12 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         let sidebar = view.addItem(withTitle: "显示或隐藏侧栏", action: #selector(toggleSidebar), keyEquivalent: "s")
         sidebar.keyEquivalentModifierMask = [.command, .control]
         sidebar.target = self
+        view.addItem(.separator())
+        view.addItem(withTitle: "显示手势控件…", action: #selector(toggleGestureControls), keyEquivalent: "").target = self
+        view.addItem(withTitle: "虚拟机上一个空间", action: #selector(previousGuestSpace), keyEquivalent: "").target = self
+        view.addItem(withTitle: "虚拟机调度中心", action: #selector(guestOverview), keyEquivalent: "").target = self
+        view.addItem(withTitle: "虚拟机下一个空间", action: #selector(nextGuestSpace), keyEquivalent: "").target = self
+        view.addItem(.separator())
         let fullScreen = view.addItem(withTitle: "进入全屏幕", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
         let windows = submenu("窗口")
@@ -1717,6 +1981,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleGestureControls) {
+            item.title = guestFocusEnabled ? "隐藏手势控件" : "显示手势控件…"
+        }
         if item.action == #selector(endSession) {
             item.title = canEndSession ? disconnectTitle : "结束会话"
         }
@@ -1730,12 +1997,14 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, Observab
         case #selector(lockApplication), #selector(about): return true
         case #selector(toggleSidebar): return canSelect
         case #selector(browseMachines): return canBrowse
+        case #selector(toggleGestureControls): return guestFocusEnabled || canControlDesktop
+        case #selector(previousGuestSpace), #selector(guestOverview), #selector(nextGuestSpace): return canControlDesktop
         case #selector(returnToDesktop): return canReturn
         case #selector(endSession): return canEndSession
         case #selector(openVault): return canPresentVault
         case #selector(exportSelectedVolume): return selected.map(canExportVolume) == true
         case #selector(restoreBackup): return canRestoreVolume
-        case #selector(createMachine): return canManage
+        case #selector(requestCreation): return canSelect
         case #selector(editMachine): return canManage && selected?.isPhoneDisk == true && selected?.problem == nil
         case #selector(revealSelectedDisk), #selector(removeSelectedMachine):
             return canManage && selected != nil && selected?.problem == nil

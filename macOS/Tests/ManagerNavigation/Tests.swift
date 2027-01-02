@@ -7,6 +7,7 @@ import AppKit
     }
 
     static func main() {
+        workspaceCreation()
         phoneReports()
         quitOrdering()
         guestKeyboard()
@@ -28,6 +29,11 @@ import AppKit
         precondition(nav.browse() && !nav.browse())
         nav.select(b.id)
         precondition(nav.page == .library && nav.selection == b.id && nav.runtime == a)
+        let creation = WorkspaceCreation.resolve(hasBinding: true, running: nav.runtime != nil,
+                                                 backupInProgress: false, canSelect: true,
+                                                 canManage: false, verification: .normal)
+        precondition(creation == .running(limited: false))
+        precondition(creation.message?.contains("正常关机") == true)
         // A repeated running notification cannot pull the user out of the list.
         precondition(!nav.showDesktop(for: a, live: true, entry: .started))
         precondition(nav.page == .library && nav.selection == b.id)
@@ -51,6 +57,34 @@ import AppKit
         nav.finish()
         precondition(nav.page == .library && nav.selection == b.id && nav.runtime == nil)
         print("ManagerNavigation passed")
+    }
+
+    private static func workspaceCreation() {
+        func request(bound: Bool = true, running: Bool = false, backup: Bool = false,
+                     selectable: Bool = true, manageable: Bool = false,
+                     verification: WorkspaceCreation.Verification = .normal) -> WorkspaceCreation {
+            WorkspaceCreation.resolve(hasBinding: bound, running: running, backupInProgress: backup,
+                                      canSelect: selectable, canManage: manageable, verification: verification)
+        }
+
+        precondition(request(manageable: true) == .create)
+        precondition(request() == .busy) // Selection alone doesn't imply an idle library.
+        precondition(request(selectable: false) == .busy)
+        precondition(request(backup: true, selectable: false) == .backup)
+        precondition(request(verification: .limited) == .limited)
+        precondition(request(verification: .unavailable) == .verifyPhone)
+        precondition(request(running: true, verification: .unavailable) == .verifyPhone)
+        precondition(request(bound: false, running: true) == .verifyPhone)
+        let limited = request(running: true, verification: .limited)
+        precondition(limited == .running(limited: true))
+        precondition(limited.message?.contains("限时后台验证") == true)
+        precondition(limited.message?.contains("正常关机") == true)
+        // A stale positive management check cannot override a newer restriction.
+        precondition(request(running: true, manageable: true) == .running(limited: false))
+        precondition(request(manageable: true, verification: .limited) == .limited)
+        precondition(request(bound: false, manageable: true) == .verifyPhone)
+        precondition(request(selectable: false, manageable: true) == .busy)
+        precondition(request(backup: true, manageable: true) == .backup)
     }
 
     private static func phoneReports() {

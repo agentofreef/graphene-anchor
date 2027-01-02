@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+work=$(mktemp -d "${TMPDIR:-/tmp}/ga-version.XXXXXXXX")
+trap 'rm -r "$work"' EXIT
+app="$work/VersionTest.app"
+mkdir -p "$app/Contents/MacOS"
+cp ../../Resources/Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleExecutable -string VersionTest "$app/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string local.grapheneanchor.VersionTest "$app/Contents/Info.plist"
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+    ../../AppVersion.swift Tests.swift -o "$app/Contents/MacOS/VersionTest"
+version=$(plutil -extract CFBundleShortVersionString raw ../../Resources/Info.plist)
+build=$(plutil -extract CFBundleVersion raw ../../Resources/Info.plist)
+"$app/Contents/MacOS/VersionTest" "v$version ($build)"
+plutil -replace CFBundleShortVersionString -string 3.2.1 "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string 12345 "$app/Contents/Info.plist"
+"$app/Contents/MacOS/VersionTest" 'v3.2.1 (12345)'
+plutil -remove CFBundleVersion "$app/Contents/Info.plist"
+"$app/Contents/MacOS/VersionTest" '版本未知'

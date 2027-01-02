@@ -63,7 +63,11 @@
     <string name="power_warning">后台运行受限，请断开后设置。</string>
     <string name="end_before_settings">请先锁定连接，再到「后台验证」设置权限。</string>
     <string name="background_remaining">剩余 %1$s</string>
-    <string name="background_notification">锁屏后继续验证</string>
+    <string name="background_notification">后台验证倒计时</string>
+    <string name="phone_lock_title">紧急锁屏</string>
+    <string name="phone_lock_explanation">点「终止并锁定」后，断开 Mac 并锁定手机。下次解锁需输入系统锁屏凭据。</string>
+    <string name="phone_lock_required">请先结束连接，在「后台验证」开启紧急锁屏。</string>
+    <string name="phone_lock_failed">已断开 Mac。系统未能强制锁屏，请手动锁定手机。</string>
     <string name="background_starting">正在开启后台验证…</string>
     <string name="alias_label">电脑简称（可选）</string>
     <string name="alias_hint">例如：工作电脑</string>
@@ -84,7 +88,7 @@
     <string name="duration_accessibility">%1$s，%2$s，调整</string>
     <string name="duration_next">下次时长</string>
     <string name="stop_countdown">切回前台验证</string>
-    <string name="terminate_verification">终止验证</string>
+    <string name="terminate_verification">终止并锁定</string>
     <string name="background_expired">后台验证已结束</string>
     <string name="continue_verification">继续验证</string>
 </resources>

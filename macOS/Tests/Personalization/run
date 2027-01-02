@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-personalization.XXXXXXXX")
+trap 'rm -r "$stage"' EXIT
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -warnings-as-errors \
+    ../../GuestTransfer/Personalization.swift Tests.swift -o "$stage/tests"
+"$stage/tests" --missing-logo
+cp ../../../assets/branding/logo-dark.svg "$stage/AnchorMark.svg"
+"$stage/tests" "$stage/GrapheneAnchor.png"
+if [[ ${1:-} == --preview ]]; then
+    preview=$(mktemp -d "${TMPDIR:-/tmp}/ga-preview.XXXXXXXX")
+    mv "$stage/GrapheneAnchor.png" "$preview/"
+    sips -Z 1920 "$preview/GrapheneAnchor.png" --out "$preview/Preview.png" >/dev/null
+    echo "$preview/Preview.png"
+fi

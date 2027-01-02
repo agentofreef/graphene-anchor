@@ -52,6 +52,8 @@ final class Workspace: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListene
     private var watchdog: RuntimeGuard?
     private let usb: WorkspaceUSBPort
     private let folderShare = WorkspaceFolderShare()
+    private var setupService: SetupService?
+    private var monitorService: GuestMonitorService?
     private var socketListener: VZVirtioSocketListener?
     private var guestConnection: VZVirtioSocketConnection?
     private var guestWire: TransferWire?
@@ -236,6 +238,31 @@ final class Workspace: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListene
 
     // All VZ device operations run on the VM queue. The connection never
     // listens on an IP interface, including when the VM has NAT enabled.
+    func listenForMetrics(memory: UInt64, epoch: UUID, receive: @escaping @MainActor (GuestReading) -> Void) {
+        gate.async { [self] in
+            guard case .running = state, !probing, monitorService == nil, phone.isValid,
+                  let device = machine.socketDevices.first as? VZVirtioSocketDevice else { return }
+            monitorService = GuestMonitorService(device: device, queue: gate, memory: memory, allowed: { [weak self] in
+                guard let self, case .running = state, !discardRequired, incident == nil,
+                      machine.state == .running, watchdog?.isActive == true, phone.isValid,
+                      PhonePower.shared.accepts(epoch) else { return false }
+                return true
+            }, receive: { reading in DispatchQueue.main.async { receive(reading) } })
+        }
+    }
+
+    func offerSetup(_ offer: SetupOffer, epoch: UUID, fingerprint: Data) {
+        gate.async { [self] in
+            guard case .running = state, !probing, setupService == nil, phone.isValid,
+                  let device = machine.socketDevices.first as? VZVirtioSocketDevice else { return }
+            setupService = SetupService(device: device, queue: gate, offer: offer) { [weak self] in
+                guard let self, case .running = state, !discardRequired, incident == nil,
+                      machine.state == .running, watchdog?.isActive == true, phone.isValid else { return false }
+                return (try? PhoneContinuationGroup.shared.requireNewWork(in: epoch, phone: fingerprint)) != nil
+            }
+        }
+    }
+
     func listenForFiles(_ accept: @escaping @MainActor (TransferWire) -> Void) {
         gate.async { [self] in
             guard case .running = state, !probing, phone.isValid, socketListener == nil,
@@ -349,6 +376,10 @@ final class Workspace: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListene
     }
 
     private func isolateDevices() {
+        monitorService?.stop()
+        monitorService = nil
+        setupService?.stop()
+        setupService = nil
         if !folderShare.remove() { discardRequired = true }
         if socketListener != nil {
             (machine.socketDevices.first as? VZVirtioSocketDevice)?.removeSocketListener(forPort: TransferWire.port)

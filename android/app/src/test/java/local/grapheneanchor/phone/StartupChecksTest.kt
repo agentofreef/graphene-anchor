@@ -6,6 +6,44 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class StartupChecksTest {
+    @Test fun phoneLockRequiresTheForegroundFullUserCredentialAndGrantedPolicy() {
+        fun status(supported: Boolean = true, foreground: Boolean = true, profile: Boolean = false,
+                   secure: Boolean = true, active: Boolean = true, granted: Boolean = true) =
+            PhoneLock.status(supported, foreground, profile, secure, active, granted)
+
+        assertEquals(PhoneLock.Status.READY, status())
+        assertEquals(PhoneLock.Status.UNAVAILABLE, status(supported = false))
+        assertEquals(PhoneLock.Status.UNAVAILABLE, status(foreground = false))
+        assertEquals(PhoneLock.Status.UNAVAILABLE, status(profile = true))
+        assertEquals(PhoneLock.Status.UNAVAILABLE, status(granted = false))
+        assertEquals(PhoneLock.Status.CREDENTIAL, status(secure = false))
+        assertEquals(PhoneLock.Status.CREDENTIAL, status(secure = false, active = false, granted = false))
+        assertEquals(PhoneLock.Status.ADMIN, status(active = false, granted = false))
+    }
+
+    @Test fun emergencyLockFailsClosedWhenUnavailableOrDenied() {
+        var requests = 0
+        for (status in PhoneLock.Status.entries) {
+            assertEquals(status == PhoneLock.Status.READY, PhoneLock.submit(status) { requests++ })
+        }
+        assertEquals(1, requests)
+        assertEquals(false, PhoneLock.submit(PhoneLock.Status.READY) { throw SecurityException("revoked") })
+    }
+
+    @Test fun startupCountsOnlyConfirmedItems() {
+        val checks = StartupChecks(true, true, true, PhoneLock.Status.READY)
+        assertEquals(4, checks.itemCount)
+        assertEquals(4, checks.readyCount)
+        assertEquals(true, checks.phoneLock)
+        assertEquals(1, checks.copy(notifications = null, background = false, battery = null).readyCount)
+        for (status in PhoneLock.Status.entries.filterNot { it == PhoneLock.Status.READY }) {
+            val incomplete = checks.copy(lockStatus = status)
+            assertEquals(false, incomplete.phoneLock)
+            assertEquals(3, incomplete.readyCount)
+            assertEquals(4, incomplete.itemCount)
+        }
+    }
+
     @Test fun notificationChecksRequireAnEnabledCountdownChannel() {
         assertNull(StartupChecks.channelEnabled(null))
         assertNull(StartupChecks.channelEnabled(NotificationManager.IMPORTANCE_UNSPECIFIED))

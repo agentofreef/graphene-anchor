@@ -56,6 +56,37 @@ struct ManagerNavigation<Record: Identifiable & Equatable> {
     mutating func lock() { self = Self() }
 }
 
+// Presentation only. Desktop.createMachine still checks idleLibrary and the
+// phone again before it opens an editor.
+enum WorkspaceCreation: Equatable {
+    enum Verification { case normal, limited, unavailable }
+    case create, running(limited: Bool), limited, verifyPhone, backup, busy
+
+    static func resolve(hasBinding: Bool, running: Bool, backupInProgress: Bool,
+                        canSelect: @autoclosure () -> Bool, canManage: @autoclosure () -> Bool,
+                        verification: Verification) -> Self {
+        guard hasBinding, verification != .unavailable else { return .verifyPhone }
+        if running { return .running(limited: verification == .limited) }
+        if backupInProgress { return .backup }
+        guard canSelect() else { return .busy }
+        guard verification == .normal else { return .limited }
+        return canManage() ? .create : .busy
+    }
+
+    var message: String? {
+        switch self {
+        case .create: return nil
+        case .running(let limited):
+            let shutdown = "工作区仍在运行。请回到桌面保存工作，在虚拟机内正常关机后再新建。"
+            return limited ? shutdown + "限时后台验证期间，还需在原手机上切回前台验证。" : shutdown
+        case .limited: return "限时后台验证期间无法新建工作区。请解锁原手机，点「切回前台验证」。"
+        case .verifyPhone: return "无法确认原手机的在线验证。请解锁原手机并重新验证。"
+        case .backup: return "正在处理加密备份，请等操作结束后再新建工作区。"
+        case .busy: return "工作区管理器正忙，请完成当前操作后再新建工作区。"
+        }
+    }
+}
+
 // Stopping a pending vault authorization can revoke the shared phone epoch.
 // Even that cleanup must wait for the user's decision about the running guest.
 enum ManagerQuit {

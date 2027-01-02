@@ -129,12 +129,32 @@ final class VolumeBackupPlan {
     private let lock = NSLock()
     private var used = false
 
-    private struct Config: Codable {
+    // The GAB1 envelope is unchanged. Preserve canonical pre-wizard metadata
+    // byte-for-byte; a new plan needs a reader that understands all of it.
+    struct Config: Codable {
         let settings: MachineSettings
         let pendingFirstBoot: Bool
+        private let settingsVersion: Int?
+
+        private static func version(for settings: MachineSettings) -> Int? {
+            settings.setup != nil || settings.cpuCount != nil || settings.memoryGiB != nil ? 2 : nil
+        }
+
+        init(settings: MachineSettings, pendingFirstBoot: Bool) {
+            self.settings = settings
+            self.pendingFirstBoot = pendingFirstBoot
+            settingsVersion = Self.version(for: settings)
+        }
+
+        static func parse(_ data: Data) throws -> Self {
+            let decoded = try JSONDecoder().decode(Self.self, from: data)
+            guard try decoded.encoded() == data else { throw backupInvalid }
+            return decoded
+        }
 
         func encoded() throws -> Data {
-            guard settings.passwordCheck == nil, settings.phoneFormat == .ga05, settings.encryptedDisk == true
+            guard settingsVersion == Self.version(for: settings),
+                  settings.passwordCheck == nil, settings.phoneFormat == .ga05, settings.encryptedDisk == true
             else { throw backupInvalid }
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
@@ -268,8 +288,8 @@ final class VolumeBackupPlan {
             return nil
         }
         guard !result.isEmpty, result.count + 28 == metadata.count else { throw backupInvalid }
-        let config = try JSONDecoder().decode(Config.self, from: result)
-        guard try config.encoded() == result, config.settings.phoneVolumeID == context.prefix(32),
+        let config = try Config.parse(result)
+        guard config.settings.phoneVolumeID == context.prefix(32),
               config.settings.phoneFingerprint == pin.fingerprint else { throw backupInvalid }
         return try restore(config, check: check, progress: progress, publish: publish)
     }

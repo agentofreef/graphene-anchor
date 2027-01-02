@@ -76,6 +76,9 @@ final class PhoneBlockLink: BlockDelivery, SessionKeySource {
             guard (try? storage.shutdownStamp()) == nil else { throw PhoneError.order }
             try storage.checkpoint()
             context = try storage.checkpointContext()
+            guard try context == storage.checkpointContext(memorySize: 16 << 30, cores: 8),
+                  try context != storage.checkpointContext(memorySize: 8 << 30, cores: 8),
+                  try context != storage.checkpointContext(memorySize: 16 << 30, cores: 6) else { throw PhoneError.order }
             guard (try? storage.delivery()) == nil else { throw PhoneError.order }
         }
         // Rejected resume, followed by a fresh connection to the same volume.

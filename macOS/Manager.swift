@@ -1,3 +1,4 @@
+import Accessibility
 import SwiftUI
 
 private extension MachineRecord {
@@ -18,21 +19,41 @@ extension MachineStorage {
     }
 }
 
+extension Desktop {
+    @objc func requestCreation() {
+        let creation = workspaceCreation
+        guard creation == .create else {
+            showCreationIssue = true
+            if let message = creation.message { AccessibilityNotification.Announcement(message).post() }
+            return
+        }
+        showCreationIssue = false
+        createMachine()
+    }
+
+    var workspaceCreation: WorkspaceCreation {
+        let verification: WorkspaceCreation.Verification
+        do {
+            try requireNewWork()
+            verification = .normal
+        } catch PhoneError.continuation {
+            verification = .limited
+        } catch {
+            verification = .unavailable
+        }
+        return .resolve(hasBinding: hasBinding, running: runtime != nil, backupInProgress: backupInProgress,
+                        canSelect: canSelect, canManage: canManage, verification: verification)
+    }
+}
+
 struct Manager: View {
     @ObservedObject var desktop: Desktop
 
     @FocusState private var listFocused: Bool
 
     var body: some View {
+        let creation = desktop.showCreationIssue ? desktop.workspaceCreation : nil
         VStack(spacing: 0) {
-            if desktop.runtime != nil {
-                WorkspaceBar(desktop: desktop)
-                if let access = desktop.access {
-                    ActiveDevices(access: access)
-                    WorkspaceAccessStatus(access: access)
-                }
-                Divider()
-            }
             if let warning = desktop.backupWarning {
                 HStack(spacing: 12) {
                     Label(warning.message, systemImage: "exclamationmark.triangle")
@@ -43,7 +64,24 @@ struct Manager: View {
                 .padding(.horizontal, 20).padding(.vertical, 12)
                 Divider()
             }
+            if let creation, let message = creation.message {
+                HStack(spacing: 12) {
+                    Label(message, systemImage: "info.circle")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if case .running = creation {
+                        Button("回到桌面", systemImage: "desktopcomputer", action: desktop.returnToDesktop)
+                            .disabled(!desktop.canReturn)
+                    }
+                    Button("知道了") { desktop.showCreationIssue = false }
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                Divider()
+            }
             split
+        }
+        .onChange(of: creation) {
+            if creation == .create { desktop.showCreationIssue = false }
         }
         .task(id: desktop.records) { await desktop.observeLibrary() }
         .sheet(item: $desktop.editor, onDismiss: focusList) { target in
@@ -89,8 +127,8 @@ struct Manager: View {
                     } description: {
                         Text("新建工作区，或用原手机在这台 Mac 上恢复 GA05 加密备份。")
                     } actions: {
-                        Button("新建工作区…", action: desktop.createMachine)
-                            .buttonStyle(.borderedProminent).controlSize(.large).disabled(!desktop.canManage)
+                        Button("新建工作区…", action: desktop.requestCreation)
+                            .buttonStyle(.borderedProminent).controlSize(.large)
                         Button("从加密备份恢复…", action: desktop.restoreBackup)
                             .disabled(!desktop.canRestoreVolume)
                         if let reason = restoreIssue { Text(reason).font(.callout).foregroundStyle(.secondary) }
@@ -98,12 +136,21 @@ struct Manager: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 Divider()
-                HStack(spacing: 12) {
-                    if desktop.runtime == nil { desktop.verificationStatus }
-                    Spacer(minLength: 0)
-                    Text("仅用可丢弃的测试数据").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let access = desktop.access {
+                        ActiveDevices(access: access)
+                        WorkspaceAccessStatus(access: access)
+                    }
+                    HStack {
+                        if let verification = desktop.workspaceVerification {
+                            VerificationStatus(read: verification, volumeActive: true)
+                        } else { desktop.verificationStatus }
+                        Spacer()
+                        Button("加密文件…", systemImage: "lock.doc", action: desktop.openVault)
+                            .disabled(!desktop.canPresentVault)
+                    }
                 }
-                .padding(.horizontal, 20).frame(minHeight: 42)
+                .padding(.horizontal, 20).padding(.vertical, 10)
             }
             .frame(minWidth: 516, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -134,15 +181,6 @@ struct Manager: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                AnchorIcon(size: 34)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("GrapheneAnchor").font(.headline)
-                    Text(AppVersion.label).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(14)
             List(selection: Binding(get: { desktop.selection }, set: desktop.select)) {
                 if let runtime = desktop.runtime {
                     Section("运行中") {
@@ -161,6 +199,7 @@ struct Manager: View {
                 }
             }
             .listStyle(.sidebar).scrollContentBackground(.hidden)
+            .padding(.top, 6)
             .focused($listFocused).onAppear(perform: focusList)
             .accessibilityLabel("工作区列表")
             if desktop.hasUnidentifiedWorkspaces {
@@ -169,12 +208,16 @@ struct Manager: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
-                Button("新建工作区…", systemImage: "plus", action: desktop.createMachine)
-                    .disabled(!desktop.canManage).help("新建工作区 (⌘N)")
+                Button("新建工作区…", systemImage: "plus", action: desktop.requestCreation)
+                    .help(desktop.canManage ? "新建工作区 (⌘N)" : "查看暂时无法新建工作区的原因")
                 Button("从加密备份恢复…", systemImage: "square.and.arrow.down", action: desktop.restoreBackup)
                     .disabled(!desktop.canRestoreVolume).help(restoreIssue ?? "需原手机单独批准")
-                Button("锁定应用", systemImage: "lock", action: desktop.lockApplication)
-                    .help("锁定整个应用 (⇧⌘L)")
+                HStack {
+                    Button("锁定应用", systemImage: "lock", action: desktop.lockApplication)
+                        .help("锁定整个应用 (⇧⌘L)")
+                    Spacer()
+                    AppVersionLabel()
+                }
             }
             .buttonStyle(.borderless).frame(maxWidth: .infinity, alignment: .leading).padding(16)
         }
@@ -240,7 +283,7 @@ struct Manager: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(record.settings.name).font(.title2.bold()).lineLimit(2)
                         .help(record.settings.name).textSelection(.enabled)
-                    Text("macOS · \(MachineStore.guestCPUCount) 核 · \(MachineStore.guestMemoryGiB) GiB 内存")
+                    Text("macOS · \(record.settings.cores) 核 · \(record.settings.ramGiB) GiB 内存")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -519,7 +562,7 @@ struct LaunchControls: View {
                 .pickerStyle(.segmented).frame(maxWidth: 320)
                 .onChange(of: quickChoice) { clearInputs() }
                 if quick {
-                    Text("密码只用于虚拟机账户 lab，不能解锁系统盘。")
+                    Text("密码只用于客机账户 \(record.settings.loginName)，不能解锁系统盘。")
                         .foregroundStyle(.secondary).font(.callout).multilineTextAlignment(.center)
                     SecureField("客机登录密码", text: $guestPassword).frame(maxWidth: 300)
                     SecureField("再次输入客机登录密码", text: $confirmation).frame(maxWidth: 300)
@@ -527,6 +570,10 @@ struct LaunchControls: View {
                     Text("首次开机后无法再使用快速设置。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            if !resuming, record.settings.setup != nil {
+                Label("登录后，在客机访达的 My Shared Files 中打开「工作区设置」。", systemImage: "gearshape")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let issue { Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack(spacing: 12) {

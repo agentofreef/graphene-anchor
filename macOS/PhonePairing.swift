@@ -177,7 +177,10 @@ struct PhonePairingView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     AnchorIcon(size: showingInvitation ? 52 : 88)
-                    Text("GrapheneAnchor").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 4) {
+                        Text("GrapheneAnchor").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                        AppVersionLabel()
+                    }
                     content
                     if let problem = issue ?? (page == .start && request == nil ? desktop.bindingIssue : nil) {
                         Label(problem, systemImage: "exclamationmark.triangle")
@@ -189,7 +192,6 @@ struct PhonePairingView: View {
                         } else if identity?.ephemeral == true {
                             Text("模拟器临时身份，退出后失效。")
                         }
-                        Text("仅用可丢弃的测试数据")
                     }
                     .font(.caption).foregroundStyle(.secondary).padding(.top, 6)
                 }

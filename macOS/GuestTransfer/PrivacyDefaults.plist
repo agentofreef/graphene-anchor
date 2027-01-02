@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>local.grapheneanchor.guest.privacy</string>
+    <key>PayloadUUID</key><string>7EF7EDEA-CFD5-4F9A-808D-FA994B22127F</string>
+    <key>PayloadDisplayName</key><string>GrapheneAnchor 工作区隐私设置</string>
+    <key>PayloadDescription</key><string>限制 Apple 个性化广告，关闭自动诊断报告和隔空投送。仅适用于工作区，可在系统设置中移除。</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadRemovalDisallowed</key><false/>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.applicationaccess</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>local.grapheneanchor.guest.privacy.restrictions</string>
+            <key>PayloadUUID</key><string>4AFDDAE7-4A2C-4D5B-B44F-705EE6E76DBA</string>
+            <key>PayloadDisplayName</key><string>广告、自动诊断和隔空投送</string>
+            <key>allowApplePersonalizedAdvertising</key><false/>
+            <key>allowDiagnosticSubmission</key><false/>
+            <key>allowAirDrop</key><false/>
+        </dict>
+    </array>
+</dict>
+</plist>

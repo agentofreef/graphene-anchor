@@ -58,7 +58,9 @@ final class PhoneDisk {
     }
 
     private func snapshotContext(_ record: MachineRecord) throws -> Data {
-        var context = try storage.checkpointContext()
+        let settings = record.settings
+        try settings.validateResources()
+        var context = try storage.checkpointContext(memorySize: settings.memoryBytes, cores: settings.cores)
         context.append(record.settings.sharedNetwork ? 1 : 0)
         if record.settings.sharedNetwork {
             context.append(try MachineStore.snapshotNetworkAddress(in: folder))

@@ -114,6 +114,19 @@ final class Installer {
         guard let requirements = image.mostFeaturefulSupportedConfiguration else {
             throw LabError("这份 macOS 恢复镜像与本机不兼容。")
         }
+        if let plan = record.settings.setup {
+            guard image.operatingSystemVersion.majorVersion >= 14 else {
+                throw LabError("工作区设置需要 macOS 14 或更高版本，请更换恢复镜像。")
+            }
+            guard plan.tools.isEmpty || image.operatingSystemVersion.majorVersion >= 15 else {
+                throw LabError("开发工具需要 macOS 15 或更高版本，请更换镜像或选择纯净预设。")
+            }
+        }
+        try record.settings.validateResources()
+        guard record.settings.cores >= requirements.minimumSupportedCPUCount,
+              record.settings.memoryBytes >= requirements.minimumSupportedMemorySize else {
+            throw LabError("镜像至少需要 \(requirements.minimumSupportedCPUCount) 核和 \(requirements.minimumSupportedMemorySize >> 30) GiB 内存，请调整配置。")
+        }
         defer { phone.queue.sync { phone.reset() } }
         try await authorize(pin: pin, volume: volume, format: format, epoch: epoch, prompt: prompt)
         defer { authorizationLost = !phone.queue.sync { phone.isValid } }
@@ -132,7 +145,7 @@ final class Installer {
         do {
             guard disk.id == volume, disk.format == format else { throw PhoneError.order }
             try store.identifyInstallationDisk(in: &staging)
-            let config = try store.configuration(at: staging.url, phoneDisk: disk)
+            let config = try store.configuration(at: staging.url, phoneDisk: disk, installing: record.settings)
             guard config.cpuCount >= requirements.minimumSupportedCPUCount,
                   config.memorySize >= requirements.minimumSupportedMemorySize else {
                 throw LabError("镜像要求的 CPU 或内存超过测试机配置。")

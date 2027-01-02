@@ -6,7 +6,9 @@ import Virtualization
 // Keep the selected directory open for the entire approval and exposure. The
 // approval identifies this root, not an immutable snapshot of its contents.
 final class WorkspaceFolder {
+    static let monitorHelper = "工作区监测.app"
     static let helper = "工作区文件传输.app"
+    static let setupHelper = "工作区设置.app"
     let url: URL
     let name: String
     let identity: Data
@@ -28,7 +30,8 @@ final class WorkspaceFolder {
               path.utf8.dropFirst().split(separator: 47, omittingEmptySubsequences: false).allSatisfy({
                   !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8)
               }),
-              name.lowercased() != Self.helper.lowercased(),
+              name.lowercased() != Self.helper.lowercased(), name.lowercased() != Self.setupHelper.lowercased(),
+              name.lowercased() != Self.monitorHelper.lowercased(),
               !lower.contains("/library/cloudstorage/"), !lower.contains("/library/mobile documents/"),
               !FileManager.default.isUbiquitousItem(at: url) else { throw Self.invalid }
         try VZMultipleDirectoryShare.validateName(name)
@@ -375,7 +378,10 @@ final class WorkspaceFolderShare {
     func expose(_ mirror: WorkspaceFolderMirror, on device: VZVirtioFileSystemDevice, allowed: () -> Bool) -> Bool {
         let folder = mirror.source
         guard active == nil, let original = device.share as? VZMultipleDirectoryShare,
-              original.directories.count == 1, original.directories[WorkspaceFolder.helper]?.isReadOnly == true,
+              original.directories[WorkspaceFolder.helper]?.isReadOnly == true,
+              original.directories.allSatisfy({ name, item in
+                  item.isReadOnly && (name == WorkspaceFolder.helper || name == WorkspaceFolder.setupHelper || name == WorkspaceFolder.monitorHelper)
+              }),
               mirror.live, folder.current, allowed() else { return false }
         var directories = original.directories
         directories[folder.name] = VZSharedDirectory(url: mirror.url, readOnly: true)

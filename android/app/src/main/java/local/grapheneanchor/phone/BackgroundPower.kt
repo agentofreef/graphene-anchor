@@ -8,7 +8,7 @@ import android.content.pm.PackageManager
 import android.os.PowerManager
 
 internal enum class SetupAction {
-    NOTIFICATIONS, NOTIFICATION_SETTINGS, BACKGROUND, BATTERY, NEARBY, NEARBY_SETTINGS, BLUETOOTH_SETTINGS
+    NOTIFICATIONS, NOTIFICATION_SETTINGS, BACKGROUND, BATTERY, PHONE_LOCK, NEARBY, NEARBY_SETTINGS, BLUETOOTH_SETTINGS
 }
 
 private fun backgroundAllowed(context: Context) = runCatching {
@@ -20,12 +20,23 @@ internal fun batteryExempt(context: Context) = runCatching {
         .isIgnoringBatteryOptimizations(context.packageName)
 }.getOrNull()
 
-internal data class StartupChecks(val notifications: Boolean?, val background: Boolean?, val battery: Boolean?) {
+internal data class StartupChecks(
+    val notifications: Boolean?,
+    val background: Boolean?,
+    val battery: Boolean?,
+    val lockStatus: PhoneLock.Status
+) {
+    val phoneLock = lockStatus == PhoneLock.Status.READY
+    private val items = listOf(notifications, background, battery, phoneLock)
+    val readyCount = items.count { it == true }
+    val itemCount = items.size
+
     companion object {
         fun read(context: Context) = StartupChecks(
             notifications = notificationsAllowed(context),
             background = backgroundAllowed(context),
-            battery = batteryExempt(context)
+            battery = batteryExempt(context),
+            lockStatus = PhoneLock.status(context)
         )
 
         fun notificationsAllowed(context: Context): Boolean? = runCatching {

@@ -54,6 +54,7 @@ internal class ApprovalView(
     private val lockAll: () -> Unit,
     private val startBackground: (SessionGroup) -> Unit,
     private val stopCountdown: (SessionGroup) -> Unit,
+    private val terminateBackground: (Long) -> Unit,
     private val continueVerification: () -> Unit,
     private val navigation: PhoneNavigation,
     private val openSetup: (SetupAction) -> Unit,
@@ -72,6 +73,7 @@ internal class ApprovalView(
         val backgroundStarting: Boolean,
         val backgroundProblem: String?,
         val notificationsEnabled: Boolean,
+        val phoneLockReady: Boolean,
         val nameDevice: String?,
         val connection: ConnectionState?
     ) {
@@ -211,7 +213,8 @@ internal class ApprovalView(
         val prompt = prompts.current
         val snapshot = State(if (foreground) pageScreens else screens, pin, window, devices,
             eligible, backgroundUntil, backgroundExpired, revocationFailed, backgroundStarting, backgroundProblem,
-            eligible != null && VerificationService.notificationsEnabled(context), nameDevice, connection)
+            eligible != null && VerificationService.notificationsEnabled(context),
+            foreground && PhoneLock.ready(context), nameDevice, connection)
         val before = current
         // The server suspends eligibility for background mode while a decision
         // is outstanding. Leave that part of the obscured page untouched.
@@ -344,6 +347,7 @@ internal class ApprovalView(
         when {
             state.backgroundExpired -> {
                 heading(context.getString(R.string.background_expired))
+                state.backgroundProblem?.let { line(it, 15, danger, 16) }
                 if (state.revocationFailed) line(context.getString(R.string.revocation_failed), 15, danger, 16)
                 button(context.getString(R.string.continue_verification), Style.PRIMARY, 24, continueVerification)
             }
@@ -377,6 +381,10 @@ internal class ApprovalView(
             heading(if (wait.loopback) "模拟器回环测试不可用" else "蓝牙尚未就绪")
             connectionStatus(state)
             macCard(wait.device)
+        }
+        line(navigation.appVersion, 14, muted, 16).apply {
+            gravity = Gravity.CENTER
+            textDirection = View.TEXT_DIRECTION_LTR
         }
     }
 
@@ -535,6 +543,11 @@ internal class ApprovalView(
         if (state.sessions.isNotEmpty() && state.eligible == null && state.backgroundUntil == null) {
             if (online) waitingForMac()
             button(if (state.sessions.size == 1) "锁定连接" else "锁定全部会话", Style.SECONDARY, 16, lockAll)
+        }
+        if (state.canLogin && state.pin != null && !state.phoneLockReady) {
+            button("设置紧急锁屏", Style.PLAIN, 12) {
+                if (current === state) openSetup(SetupAction.PHONE_LOCK)
+            }
         }
     }
 
@@ -846,13 +859,13 @@ internal class ApprovalView(
 
     private fun showStartup(state: State) = with(column) {
         val checks = StartupChecks.read(context)
-        val ready = listOf(checks.notifications, checks.background, checks.battery).count { it == true }
+        val complete = checks.readyCount == checks.itemCount
         navigation.addBrand(row(4))
         heading("启动自检")
-        line("已就绪  $ready / 3", 16, if (ready == 3) green else muted, 6)
+        line("已就绪  ${checks.readyCount} / ${checks.itemCount}", 16, if (complete) green else muted, 6)
         startupChecks(state, checks)
         actionSpace()
-        button(if (ready == 3) "完成" else "继续", Style.PRIMARY, 20) {
+        button(if (complete) "完成" else "继续", Style.PRIMARY, 20) {
             if (current === state && startupPending) {
                 startupPending = false
                 draw(state)
@@ -946,7 +959,7 @@ internal class ApprovalView(
             verificationMode(until, presenceOnly = state.sessions.size == 1)
         }
         durationPicker(state)
-        val ready = state.notificationsEnabled && !state.backgroundStarting
+        val ready = state.notificationsEnabled && state.phoneLockReady && !state.backgroundStarting
         if (until == null && ready && state.approvals.any { it.request?.permission?.volumeFormat != null }) {
             line(context.getString(R.string.background_disk_warning), 14, muted, 4)
         }
@@ -956,6 +969,7 @@ internal class ApprovalView(
                 gravity = Gravity.CENTER_VERTICAL
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             }
+            !state.phoneLockReady -> line(context.getString(R.string.phone_lock_required), 14, muted, 8)
             !state.notificationsEnabled -> line(context.getString(R.string.end_before_settings), 14, muted, 8)
             until == null && BackgroundPower.read(context) == BackgroundPower.RESTRICTED ->
                 line(context.getString(R.string.power_warning), 14, danger, 4)
@@ -966,7 +980,9 @@ internal class ApprovalView(
         actionSpace()
         if (until != null) {
             decisionRow {
-                sessionButton(context.getString(R.string.terminate_verification), Style.DESTRUCTIVE, lockAll)
+                sessionButton(context.getString(R.string.terminate_verification), Style.DESTRUCTIVE) {
+                    terminateBackground(until)
+                }
                 if (ready) sessionButton(context.getString(R.string.extend_background), Style.APPROVE) { startBackground(group) }
             }
             if (ready && state.approvals.isEmpty()) {

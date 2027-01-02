@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 stage=$(mktemp -d "$PWD/.volume-backup.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 export TMPDIR="$stage"
-sources=(../../{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift
+sources=(../../{Machine,WorkspaceSetup,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift
          ../../CryptoService/SessionDisk.swift ../../VolumeBackup{,Files}.swift ../../Backup{Lifecycle,Job}.swift)
 xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
     -D LAB_INSTALLER -D LAB_VOLUME_BACKUP_TESTS \

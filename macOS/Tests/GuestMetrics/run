@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-metrics.XXXXXXXX")
+trap 'rm -r "$stage"' EXIT
+xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 \
+  ../../GuestSample.swift ../../GuestMonitorService.swift Tests.swift -o "$stage/test"
+"$stage/test"

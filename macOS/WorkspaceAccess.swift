@@ -46,19 +46,26 @@ private final class WorkspacePermit: @unchecked Sendable {
 
 @MainActor
 final class WorkspaceAccess: ObservableObject {
-    nonisolated static func guestHelper(in bundle: Bundle = .main) throws -> URL {
+    enum Utility { case transfer, setup, monitor }
+
+    nonisolated static func guestHelper(in bundle: Bundle = .main, kind: Utility = .transfer) throws -> URL {
+        let (app, hashKey): (String, String) = switch kind {
+        case .transfer: ("GuestTransfer", "GrapheneAnchorGuestHash")
+        case .setup: ("WorkspaceSetup", "GrapheneAnchorSetupHash")
+        case .monitor: ("WorkspaceMonitor", "GrapheneAnchorMonitorHash")
+        }
         var code: SecStaticCode?
         var requirement: SecRequirement?
         let flags = SecCSFlags(rawValue: 0)
-        guard let url = bundle.url(forResource: "GuestTransfer", withExtension: "app"),
-              let hash = bundle.object(forInfoDictionaryKey: "GrapheneAnchorGuestHash") as? String,
+        guard let url = bundle.url(forResource: app, withExtension: "app"),
+              let hash = bundle.object(forInfoDictionaryKey: hashKey) as? String,
               hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               SecStaticCodeCreateWithPath(url as CFURL, flags, &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(
-                "identifier \"local.grapheneanchor.GuestTransfer\" and cdhash H\"\(hash)\"" as CFString,
+                "identifier \"local.grapheneanchor.\(app)\" and cdhash H\"\(hash)\"" as CFString,
                 flags, &requirement) == errSecSuccess, let requirement,
               SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
-        else { throw LabError("文件传输工具缺失或签名无效。") }
+        else { throw LabError("工作区工具缺失或签名无效。") }
         return url
     }
     private weak var workspace: Workspace?
@@ -87,13 +94,18 @@ final class WorkspaceAccess: ObservableObject {
     private var deviceDeadline: Task<Void, Never>?
     private var returningDevice = false
     let devices = WorkspaceUSB()
+    let setup: SetupOffer?
+    @Published var showingSetupHelp: Bool
     @Published private(set) var status: String?
     @Published private(set) var code: String?
     @Published private(set) var busy = false
     @Published private(set) var attached: UUID?
 
     init(workspace: Workspace, window: NSWindow, pin: PhonePin, volume: Data, epoch: UUID,
-         disk: PhoneAuthorization, library: URL, cleanup: WorkspaceFolderCleanup, available: @escaping () -> Bool) throws {
+         disk: PhoneAuthorization, library: URL, cleanup: WorkspaceFolderCleanup,
+         setup: SetupOffer?, available: @escaping () -> Bool) throws {
+        self.setup = setup
+        showingSetupHelp = setup?.plan.tools.isEmpty == false
         self.workspace = workspace
         self.window = window
         self.pin = pin
@@ -132,6 +144,7 @@ final class WorkspaceAccess: ObservableObject {
     func shutdown() {
         guard !closed else { return }
         closed = true
+        showingSetupHelp = false
         devices.disconnected = nil
         devices.stop()
         deviceDeadline?.cancel()
@@ -571,21 +584,35 @@ struct WorkspaceAccessButton: View {
         } label: {
             Label(access.sharedFolder == nil ? "文件与 USB" : "文件与 USB · 共享中",
                   systemImage: access.sharedFolder == nil ? "cable.connector" : "folder.badge.person.crop")
+                .labelStyle(.iconOnly)
+                .frame(width: 26, height: 26)
+                .foregroundStyle(access.sharedFolder != nil || access.attached != nil ? Color.accentColor : Color.primary)
         }
+        .help(access.sharedFolder != nil ? "文件与 USB · 只读共享中" : access.attached != nil ? "文件与 USB · 已接入设备" : "文件与 USB")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            WorkspaceAccessPanel(access: access, devices: access.devices)
+            WorkspaceAccessPanel(access: access, devices: access.devices) {
+                showing = false
+                access.showingSetupHelp = true
+            }
         }
         .onChange(of: access.busy) { if access.busy { showing = false } }
+        .onDisappear { showing = false }
     }
 }
 
 private struct WorkspaceAccessPanel: View {
     @ObservedObject var access: WorkspaceAccess
     @ObservedObject var devices: WorkspaceUSB
+    let showSetup: () -> Void
     @State private var browsing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if access.setup != nil {
+                Button("如何打开工作区设置？", systemImage: "gearshape", action: showSetup)
+                    .buttonStyle(.borderless)
+                Divider()
+            }
             Text("文件传输").font(.headline)
             if let folder = access.sharedFolder {
                 HStack {
@@ -663,6 +690,9 @@ private struct WorkspaceAccessPanel: View {
 struct WorkspaceAccessStatus: View {
     @ObservedObject var access: WorkspaceAccess
     var body: some View {
+        if access.showingSetupHelp, let setup = access.setup, access.status == nil {
+            WorkspaceSetupHint(offer: setup) { access.showingSetupHelp = false }
+        }
         if let message = access.status {
             HStack(spacing: 10) {
                 if let code = access.code {

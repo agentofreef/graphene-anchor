@@ -341,7 +341,7 @@ private final class VaultSession: @unchecked Sendable {
                 }
             }.frame(minHeight: 38)
             Divider()
-            Label("仅限测试数据。强制退出后请核对目标；已导出的明文副本不可撤回。", systemImage: "exclamationmark.triangle.fill")
+            Label("强制退出后请核对目标；已导出的明文副本不可撤回。", systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange).font(.callout)
         }
         .padding(22).frame(width: 640, height: 480)

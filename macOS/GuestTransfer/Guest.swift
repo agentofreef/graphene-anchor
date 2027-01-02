@@ -5,8 +5,6 @@ import SwiftUI
 private enum GuestError: String, LocalizedError {
     case selection = "请选择一个本地文件夹，或选择 1 至 64 个本地文件。"
     case cloud = "请选择 iCloud 云盘以外的本地文件或文件夹。"
-    case connection = "无法连接 Mac。请确认 Mac 端的工作区支持文件传输。"
-    case timeout = "连接 Mac 超时。请检查工作区后重试。"
 
     var errorDescription: String? { rawValue }
 }
@@ -82,57 +80,7 @@ private final class GuestRequest: @unchecked Sendable {
     }
 
     private func connect() throws -> TransferWire {
-        let fd = Darwin.socket(AF_VSOCK, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw GuestError.connection }
-        defer { Darwin.close(fd) }
-
-        let flags = fcntl(fd, F_GETFL)
-        var enabled: Int32 = 1
-        guard flags >= 0,
-              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
-              fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0
-        else { throw GuestError.connection }
-
-        // sys/vsock.h specifies host byte order for both fields. The packed
-        // sockaddr_vm is shorter than sockaddr, so provide aligned storage.
-        var address = sockaddr_vm()
-        address.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
-        address.svm_family = sa_family_t(AF_VSOCK)
-        address.svm_port = TransferWire.port
-        address.svm_cid = UInt32(VMADDR_CID_HOST)
-        var storage = sockaddr_storage()
-        withUnsafeMutableBytes(of: &storage) { $0.storeBytes(of: address, as: sockaddr_vm.self) }
-        let result = withUnsafePointer(to: &storage) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(address.svm_len))
-            }
-        }
-        if result != 0 {
-            guard errno == EINPROGRESS else { throw GuestError.connection }
-            try waitForConnection(fd)
-        }
-        try check()
-        guard fcntl(fd, F_SETFL, flags) == 0 else { throw GuestError.connection }
-        return try TransferWire(duplicating: fd)
-    }
-
-    private func waitForConnection(_ fd: Int32) throws {
-        let deadline = ContinuousClock.now + .seconds(15)
-        var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        while ContinuousClock.now < deadline {
-            try check()
-            let result = poll(&event, 1, 100)
-            if result == 0 || (result < 0 && errno == EINTR) { continue }
-            var error: Int32 = 0
-            var length = socklen_t(MemoryLayout<Int32>.size)
-            guard result == 1, event.revents & Int16(POLLOUT) != 0,
-                  event.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0,
-                  getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0
-            else { throw GuestError.connection }
-            return
-        }
-        throw GuestError.timeout
+        try GuestSocket.withHost(port: TransferWire.port, check: check) { try TransferWire(duplicating: $0) }
     }
 }
 
@@ -278,7 +226,7 @@ private struct TransferView: View {
             }
             .controlSize(.large)
             Divider()
-            Label("仅用可丢弃的测试数据。已交付的明文副本无法撤回。", systemImage: "exclamationmark.triangle")
+            Label("已交付的明文副本无法撤回。", systemImage: "exclamationmark.triangle")
                 .font(.callout).foregroundStyle(.secondary)
         }
         .padding(20)

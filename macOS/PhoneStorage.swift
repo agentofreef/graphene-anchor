@@ -108,7 +108,8 @@ final class PhoneStorage: GroupedBlockStorage {
         }
     }
 
-    func checkpointContext() throws -> Data {
+    func checkpointContext(memorySize: UInt64 = MachineStore.guestMemorySize,
+                           cores: Int = MachineStore.guestCPUCount) throws -> Data {
         try lock.withLock {
             guard snapshotIdentity != nil else { throw PhoneError.order }
             let info = try snapshotMetadata()
@@ -118,7 +119,7 @@ final class PhoneStorage: GroupedBlockStorage {
             data.append(contentsOf: format.rawValue.utf8)
             for value in [UInt64(info.st_ino), UInt64(info.st_size), UInt64(truncatingIfNeeded: info.st_mtimespec.tv_sec),
                           UInt64(info.st_mtimespec.tv_nsec), UInt64(truncatingIfNeeded: info.st_ctimespec.tv_sec),
-                          UInt64(info.st_ctimespec.tv_nsec), MachineStore.guestMemorySize, UInt64(MachineStore.guestCPUCount)] {
+                          UInt64(info.st_ctimespec.tv_nsec), memorySize, UInt64(cores)] {
                 withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) }
             }
             return data

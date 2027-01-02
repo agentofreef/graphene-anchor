@@ -91,6 +91,29 @@ struct MachineSettings: Codable, Equatable {
     var phoneFingerprint: Data? = nil
     private(set) var phoneDiskFormat: PhoneDiskFormat? = nil
     var freezePolicy: FreezePolicy? = nil
+    var setup: WorkspaceSetup? = nil
+    var cpuCount: Int? = nil
+    var memoryGiB: Int? = nil
+
+    var cores: Int { cpuCount ?? MachineStore.guestCPUCount }
+    var ramGiB: Int { memoryGiB ?? Int(MachineStore.guestMemoryGiB) }
+    var memoryBytes: UInt64 { UInt64(clamping: ramGiB) << 30 }
+    var loginName: String { setup == nil ? "lab" : "user" }
+
+    var resourceIssue: String? {
+        guard MachineStore.coreOptions.contains(cores), MachineStore.memoryOptions.contains(ramGiB) else {
+            return "处理器或内存超出本机支持范围，请调整配置。"
+        }
+        let needed = SnapshotBudget.minimumPhysical(for: memoryBytes)
+        if effectiveFreezePolicy == .snapshot && ProcessInfo.processInfo.physicalMemory < needed {
+            return "保存 \(ramGiB) GiB 快照至少需要 \(needed >> 30) GiB 宿主内存。请降低客机内存或选择立即停机。"
+        }
+        return nil
+    }
+
+    func validateResources() throws {
+        if let resourceIssue { throw LabError(resourceIssue) }
+    }
 
     var phoneFormat: PhoneDiskFormat { phoneDiskFormat ?? .ga02 }
     var effectiveFreezePolicy: FreezePolicy { freezePolicy ?? .stop }
@@ -191,6 +214,20 @@ struct MachineRecord: Identifiable, Equatable {
 
 final class MachineStore {
     static let guestCPUCount: Int = 8
+    static let supportedCores = [4, 6, 8, 10, 12, 14, 16]
+    static let supportedRAM = [8, 12, 16]
+    static var coreOptions: [Int] {
+        supportedCores.filter {
+            $0 >= VZVirtualMachineConfiguration.minimumAllowedCPUCount &&
+            $0 <= VZVirtualMachineConfiguration.maximumAllowedCPUCount
+        }
+    }
+    static var memoryOptions: [Int] {
+        supportedRAM.filter {
+            (VZVirtualMachineConfiguration.minimumAllowedMemorySize...VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+                .contains(UInt64($0) << 30)
+        }
+    }
     static let guestMemorySize: UInt64 = 16 << 30
     static let guestSnapshotCapacity: UInt64 = guestMemorySize + guestMemorySize / 4
     static let guestMemoryGiB = guestMemorySize >> 30
@@ -420,6 +457,9 @@ final class MachineStore {
     }
 
     private static func validated(_ settings: MachineSettings) throws -> MachineSettings {
+        guard supportedCores.contains(settings.cores), supportedRAM.contains(settings.ramGiB) else {
+            throw LabError("工作区硬件配置无效。")
+        }
         var result = settings
         result.name = settings.name.trimmingCharacters(in: .whitespaces)
         guard !result.name.isEmpty, result.name.count <= 64, result.name.utf8.count <= 1024,
@@ -841,6 +881,10 @@ final class MachineStore {
     func save(_ settings: MachineSettings, for record: MachineRecord, authorize: () throws -> Void) throws -> MachineRecord {
         try requireCurrent(record)
         try settings.requireSameDisk(as: record.settings)
+        guard !record.hasSavedSnapshot || (settings.cores == record.settings.cores &&
+            settings.memoryBytes == record.settings.memoryBytes && settings.setup == record.settings.setup)
+        else { throw LabError("请先恢复或删除快照，再修改硬件或初始化设置。") }
+        if !record.hasSavedSnapshot { try settings.validateResources() }
         let result = try uniqueSettings(settings, excluding: record.folder)
         try write(result, for: record.folder, authorize: authorize)
         return try snapshot(at: record.folder)
@@ -974,14 +1018,14 @@ final class MachineStore {
         return false
     }
 
-    static func quickStartOptions(password: String) throws -> VZMacOSVirtualMachineStartOptions {
+    static func quickStartOptions(password: String, settings: MachineSettings) throws -> VZMacOSVirtualMachineStartOptions {
         #if LAB_GUEST_PROVISIONING
         if #available(macOS 27.0, *) {
             let validationError = LabError("快速设置验证失败，请检查密码后重试。")
             guard !password.isEmpty else { throw validationError }
             let guest = VZMacGuestProvisioningOptions()
-            guest.username = "lab"
-            guest.fullName = "GrapheneAnchor Lab"
+            guest.username = settings.loginName
+            guest.fullName = settings.setup == nil ? "GrapheneAnchor Lab" : "User"
             guest.password = password
             guest.logsInAutomatically = false
             guest.enablesRemoteLogin = false
@@ -998,7 +1042,9 @@ final class MachineStore {
     }
 
     func configuration(at folder: URL, sharedNetwork: Bool = false, volume: URL? = nil, phoneDisk: PhoneDisk? = nil,
-                       expected: MachineRecord? = nil) throws -> VZVirtualMachineConfiguration {
+                       expected: MachineRecord? = nil, installing: MachineSettings? = nil) throws -> VZVirtualMachineConfiguration {
+        let resources = expected?.settings ?? installing ?? MachineSettings()
+        try resources.validateResources()
         let isBundle = Self.isBundleName(folder.lastPathComponent)
         if let expected, !isBundle || expected.folder != folder {
             throw LabError("工作区路径与已授权的工作区不符。")
@@ -1050,8 +1096,8 @@ final class MachineStore {
         let config = VZVirtualMachineConfiguration()
         config.platform = platform
         config.bootLoader = VZMacOSBootLoader()
-        config.cpuCount = Self.guestCPUCount
-        config.memorySize = Self.guestMemorySize
+        config.cpuCount = resources.cores
+        config.memorySize = resources.memoryBytes
         config.graphicsDevices = [graphics]
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
         if sharedNetwork {

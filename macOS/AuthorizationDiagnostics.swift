@@ -7,6 +7,8 @@ enum AuthorizationDiagnostics {
         try checkFreezeSettings()
         try checkVerificationCode()
         _ = try WorkspaceAccess.guestHelper()
+        _ = try WorkspaceAccess.guestHelper(kind: .setup)
+        _ = try WorkspaceAccess.guestHelper(kind: .monitor)
         try checkWorkspaceOperations()
         let signer = P256.Signing.PrivateKey()
         let certificate = try PhoneProof.randomBytes()

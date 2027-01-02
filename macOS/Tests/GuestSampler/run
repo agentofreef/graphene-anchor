@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-sampler.XXXXXXXX")
+trap 'rm -r "$stage"' EXIT
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -warnings-as-errors \
+    ../../GuestSample.swift ../../GuestTransfer/GuestSampler.swift Tests.swift -o "$stage/tests"
+"$stage/tests" "$@"

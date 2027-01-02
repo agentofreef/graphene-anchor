@@ -61,7 +61,8 @@ struct WorkspaceManifest: Sendable {
                 if permission == .shareFolder {
                     let name = String(decoding: try filename(entry.source), as: UTF8.self)
                     guard entries.count == 1, entry.size == 0,
-                          name.lowercased() != "工作区文件传输.app",
+                          name.lowercased() != "工作区文件传输.app", name.lowercased() != "工作区设置.app",
+                          name.lowercased() != "工作区监测.app",
                           entry.destination.utf8.elementsEqual(("/My Shared Files/" + name).utf8)
                     else { throw PhoneError.binding }
                 }

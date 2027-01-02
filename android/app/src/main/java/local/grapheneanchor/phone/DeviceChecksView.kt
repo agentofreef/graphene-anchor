@@ -32,13 +32,14 @@ internal class DeviceChecksView(context: Context) : LinearLayout(context) {
     }
 
     fun startup(checks: StartupChecks, notificationsAsked: Boolean, open: (SetupAction) -> Unit) {
-        fun item(name: String, ok: Boolean?, pass: String, fix: String, action: SetupAction) {
+        fun item(name: String, ok: Boolean?, pass: String, fix: String, action: SetupAction?) {
             if (childCount > 0) divider()
             val status = when (ok) { true -> pass; false -> fix; null -> "手动检查" }
             row(68).apply {
                 icon(ok)
                 label(name, 16, Color.BLACK, stretch = true).setPaddingRelative(10.dp, 0, 4.dp, 0)
                 label(status, 14, if (ok == true) muted else amber)
+                if (action == null) return@apply
                 addView(ImageView(context).apply {
                     setImageResource(R.drawable.details_chevron)
                     importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -56,6 +57,13 @@ internal class DeviceChecksView(context: Context) : LinearLayout(context) {
             if (request) SetupAction.NOTIFICATIONS else SetupAction.NOTIFICATION_SETTINGS)
         item("后台运行", checks.background, "未受限", "解除限制", SetupAction.BACKGROUND)
         item("电池优化", checks.battery, "已豁免", "申请豁免", SetupAction.BATTERY)
+        val lockFix = when (checks.lockStatus) {
+            PhoneLock.Status.UNAVAILABLE -> "不可用"
+            PhoneLock.Status.CREDENTIAL -> "设置锁屏密码"
+            else -> "去授权"
+        }
+        item(context.getString(R.string.phone_lock_title), checks.phoneLock, "已授权", lockFix,
+            SetupAction.PHONE_LOCK.takeUnless { checks.lockStatus == PhoneLock.Status.UNAVAILABLE })
     }
 
     fun security(report: MacSecurity, compact: Boolean) {

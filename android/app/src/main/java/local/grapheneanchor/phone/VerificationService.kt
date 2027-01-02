@@ -2,10 +2,8 @@ package local.grapheneanchor.phone
 
 import android.Manifest
 import android.app.KeyguardManager
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -14,9 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.graphics.drawable.Icon
 import android.os.Binder
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -31,12 +27,12 @@ internal class VerificationService : Service() {
         private const val SERVICE_TYPE = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         private const val START_LIMIT_MS = 1_000L
         private const val START_FAILURE = "后台验证未开启。请检查通知权限和系统后台限制后重试。"
-        private const val CHANNEL = "timed_verification"
-        private const val STOP = "local.grapheneanchor.phone.STOP_VERIFICATION"
+        private const val LEGACY_CHANNEL = "timed_verification"
+        private const val CHANNEL = "timed_verification_lock"
         private const val NOTIFICATION = 1
-        private const val REVISION = "local.grapheneanchor.phone.NOTIFICATION_REVISION"
         private const val UNTIL = "until"
         private const val REQUIRE_CONTINUE = "require_continue"
+        private const val LOCK_FAILED = "phone_lock_failed"
 
         val bluetoothPermissions get() = arrayOf(
             Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE
@@ -46,13 +42,23 @@ internal class VerificationService : Service() {
             context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
         }
 
-        fun countdownChannel(manager: NotificationManager) = manager.getNotificationChannel(CHANNEL)
+        fun countdownChannel(manager: NotificationManager): NotificationChannel? =
+            manager.getNotificationChannel(CHANNEL) ?: manager.getNotificationChannel(LEGACY_CHANNEL)
 
-        fun ensureCountdownChannel(context: Context) {
+        fun ensureCountdownChannel(context: Context): NotificationChannel {
             val manager = checkNotNull(context.getSystemService(NotificationManager::class.java))
-            if (countdownChannel(manager) == null) {
-                manager.createNotificationChannel(NotificationChannel(CHANNEL, "后台验证倒计时", NotificationManager.IMPORTANCE_LOW))
+            val existing = countdownChannel(manager)
+            // Android can hide LOW notifications on the lock screen. Channel importance
+            // cannot be raised in place. Preserve explicit choices, including blocked channels.
+            if (existing != null && (existing.id == CHANNEL || !BackgroundNotice.canUpgrade(existing.importance,
+                    existing.hasUserSetImportance(), existing.hasUserSetSound(), existing.lockscreenVisibility))) {
+                return existing
             }
+            val channel = NotificationChannel(CHANNEL, "后台验证与紧急锁屏", NotificationManager.IMPORTANCE_DEFAULT)
+            channel.setSound(null, null)
+            channel.enableVibration(false)
+            manager.createNotificationChannel(channel)
+            return channel
         }
 
         fun notificationsEnabled(context: Context) = StartupChecks.notificationsAllowed(context) == true
@@ -76,7 +82,7 @@ internal class VerificationService : Service() {
     private val restrictions by lazy { getSharedPreferences("verification", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val expire = Runnable { invalidate() }
-    private var terminate: PendingIntent? = null
+    private var notice: BackgroundNotice? = null
     private val duration by lazy { BackgroundDuration(this) }
     private class Pending(val group: SessionGroup, started: Long, val seconds: Int) {
         val until = started + seconds * 1_000L
@@ -109,11 +115,17 @@ internal class VerificationService : Service() {
         }
     var requiresContinue = false
         private set
+    var lockFailed = false
+        private set
 
     private val invalidations = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                STOP -> if (server?.backgroundUntil != null || requested != null) invalidate()
+                BackgroundNotice.STOP, BackgroundNotice.DISMISS -> {
+                    val exit = BackgroundNotice.resolve(intent.action, intent.identifier, notice?.id,
+                        server?.backgroundUntil, requested?.until, elapsedRealtime()) ?: return
+                    invalidate(lockPhone = exit == BackgroundNotice.Exit.LOCK)
+                }
                 Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     val active = server
                     if (active?.backgroundUntil == null || requested != null || !available() ||
@@ -127,8 +139,10 @@ internal class VerificationService : Service() {
     override fun onCreate() {
         super.onCreate()
         requiresContinue = restrictions.getBoolean(REQUIRE_CONTINUE, false)
+        lockFailed = restrictions.getBoolean(LOCK_FAILED, false)
         registerReceiver(invalidations, IntentFilter().apply {
-            addAction(STOP)
+            addAction(BackgroundNotice.STOP)
+            addAction(BackgroundNotice.DISMISS)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
@@ -148,7 +162,7 @@ internal class VerificationService : Service() {
     private fun focused() = observer?.focused() == true && unlocked()
 
     private fun promoted() = runCatching {
-        foregroundServiceType == SERVICE_TYPE && notificationsEnabled(this)
+        foregroundServiceType == SERVICE_TYPE && notificationsEnabled(this) && PhoneLock.ready(this)
     }.getOrDefault(false)
 
     private fun validMode(active: ApprovalServer): Boolean {
@@ -358,6 +372,10 @@ internal class VerificationService : Service() {
             update()
             return
         }
+        if (!PhoneLock.ready(this)) {
+            observer?.unavailable(getString(R.string.phone_lock_required))
+            return
+        }
         val pending = Pending(group, elapsedRealtime(), duration.seconds)
         val active = server ?: return
         requested = pending
@@ -397,26 +415,12 @@ internal class VerificationService : Service() {
         }
         try {
             check(elapsedRealtime() < pending.deadline && focused() && available())
-            ensureCountdownChannel(this)
-            check(notificationsEnabled(this))
-            val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-            val stop = terminate ?: PendingIntent.getBroadcast(this, 0, Intent(STOP).setPackage(packageName),
-                PendingIntent.FLAG_IMMUTABLE)
-            terminate = stop
-            val icon = Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel)
-            val notification = Notification.Builder(this, CHANNEL)
-                .setContentTitle("后台验证倒计时")
-                .setContentText(getString(R.string.background_notification))
-                .setDeleteIntent(stop)
-                .addAction(Notification.Action.Builder(icon, getString(R.string.terminate_verification), stop).build())
-                .setSmallIcon(R.drawable.anchor)
-                .setVisibility(Notification.VISIBILITY_SECRET)
-                .setOngoing(true).setOnlyAlertOnce(true).setLocalOnly(true)
-                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                .addExtras(Bundle().apply { putInt(REVISION, startId) })
-                .setWhen(System.currentTimeMillis() + (until - elapsedRealtime()))
-                .setUsesChronometer(true).setChronometerCountDown(true)
-                .setContentIntent(open).build()
+            val channel = ensureCountdownChannel(this)
+            check(notificationsEnabled(this) && PhoneLock.ready(this))
+            val controls = notice ?: BackgroundNotice(this, channel.id).also { notice = it }
+            val notification = controls.build(this, startId, System.currentTimeMillis() + (until - elapsedRealtime()))
+            // An explicit stop can arrive as soon as the first notification is visible.
+            if (server?.backgroundUntil == null) check(restrictions.edit().putBoolean(REQUIRE_CONTINUE, true).commit())
             startForeground(NOTIFICATION, notification, SERVICE_TYPE)
             confirmNotification(pending, startId, notification.`when`)
         } catch (_: RuntimeException) {
@@ -431,11 +435,7 @@ internal class VerificationService : Service() {
         if (elapsedRealtime() >= pending.deadline || !focused() || !available()) return failedStart()
         val posted = runCatching {
             checkNotNull(getSystemService(NotificationManager::class.java)).activeNotifications.any { item ->
-                val notice = item.notification
-                item.id == NOTIFICATION && notice.channelId == CHANNEL &&
-                    notice.extras?.getInt(REVISION, -1) == startId && notice.`when` == displayUntil &&
-                    notice.flags and Notification.FLAG_FOREGROUND_SERVICE != 0 &&
-                    notice.actions?.singleOrNull()?.actionIntent == terminate && terminate != null
+                item.id == NOTIFICATION && notice?.matches(item.notification, startId, displayUntil) == true
             }
         }.getOrDefault(false)
         val prepared = pending.prepared
@@ -443,11 +443,8 @@ internal class VerificationService : Service() {
             handler.postDelayed({ confirmNotification(pending, startId, displayUntil) }, 50L)
             return
         }
-        val initial = active.backgroundUntil == null
-        if (initial && !restrictions.edit().putBoolean(REQUIRE_CONTINUE, true).commit()) return failedStart()
         if (!focused() || !available() || !promoted() || !holdCpu(pending.until) ||
             !focused() || elapsedRealtime() >= pending.deadline || !active.timeVerification(prepared)) {
-            if (initial) restrictions.edit().remove(REQUIRE_CONTINUE).apply()
             return failedStart()
         }
         requested = null
@@ -476,7 +473,6 @@ internal class VerificationService : Service() {
             }
             if (!active.stopCountdown(group)) return invalidate()
             stopTimer()
-            restrictions.edit().remove(REQUIRE_CONTINUE).apply()
             update()
         }
         finish()
@@ -484,7 +480,8 @@ internal class VerificationService : Service() {
 
     fun continueVerification() {
         if (!requiresContinue || !focused() || server != null) return
-        restrictions.edit().remove(REQUIRE_CONTINUE).apply()
+        restrictions.edit().remove(REQUIRE_CONTINUE).remove(LOCK_FAILED).apply()
+        lockFailed = false
         requiresContinue = false
         waiting = ConnectionState(mode, ConnectionStatus.STARTING)
     }
@@ -502,18 +499,25 @@ internal class VerificationService : Service() {
     }.getOrDefault(false)
 
     private fun stopTimer() {
+        if (!requiresContinue) restrictions.edit().remove(REQUIRE_CONTINUE).apply()
         requested = null
         val held = cpu
         cpu = null
         if (held?.isHeld == true) held.release()
         handler.removeCallbacks(expire)
-        terminate?.cancel()
-        terminate = null
+        notice?.cancel()
+        notice = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    fun disconnect() {
+    fun terminateBackground(until: Long) {
+        if (server?.backgroundUntil == until && elapsedRealtime() < until) invalidate(lockPhone = true)
+    }
+
+    fun disconnect() = disconnect(lockPhone = false)
+
+    private fun disconnect(lockPhone: Boolean) {
         visible = false
         waitingForScan = false
         backgroundProblem = null
@@ -521,14 +525,23 @@ internal class VerificationService : Service() {
         server = null
         val link = ble
         ble = null
-        if (previous?.backgroundUntil != null || cpu != null) requiresContinue = true
-        previous?.stop()
-        if (link != null) runCatching { link.transport.close() }
-        if (requiresContinue || requested != null) stopTimer()
+        if (lockPhone || previous?.backgroundUntil != null || cpu != null) requiresContinue = true
+        // Revoke locally before asking Android for strong authentication. Never wait
+        // for a Bluetooth teardown or the Mac to acknowledge the disconnection.
+        try {
+            previous?.stop()
+        } finally {
+            if (lockPhone) {
+                lockFailed = !PhoneLock.lockNow(this)
+                if (lockFailed) restrictions.edit().putBoolean(LOCK_FAILED, true).apply()
+            }
+            if (link != null) runCatching { link.transport.close() }
+            if (requiresContinue || requested != null) stopTimer()
+        }
     }
 
-    private fun invalidate() {
-        disconnect()
+    private fun invalidate(lockPhone: Boolean = false) {
+        disconnect(lockPhone)
         observer?.disconnected()
     }
 

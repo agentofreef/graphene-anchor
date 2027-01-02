@@ -22,15 +22,14 @@ final class SessionSnapshot {
     static func requiredCapacity(for memorySize: UInt64) throws -> UInt64 {
         guard memorySize > 0, memorySize <= MachineStore.guestMemorySize,
               memorySize.isMultiple(of: UInt64(getpagesize())) else { throw Self.insufficient }
-        return memorySize + max(memorySize / 4, Self.gibibyte / 8)
+        return SnapshotBudget.capacity(for: memorySize)
     }
 
     init(memorySize: UInt64) throws {
         self.memorySize = memorySize
         capacity = try Self.requiredCapacity(for: memorySize)
-        let required = memorySize + capacity
-        guard ProcessInfo.processInfo.physicalMemory >= required + 8 * Self.gibibyte,
-              try Self.availableMemory() >= required + 4 * Self.gibibyte else { throw Self.insufficient }
+        guard ProcessInfo.processInfo.physicalMemory >= SnapshotBudget.minimumPhysical(for: memorySize),
+              try Self.availableMemory() >= SnapshotBudget.minimumAvailable(for: memorySize) else { throw Self.insufficient }
         volume = try PlatformRAMDirectory(snapshotCapacity: capacity)
     }
 
