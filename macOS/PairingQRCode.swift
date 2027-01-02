@@ -15,17 +15,6 @@ struct PairingTicket: Equatable {
         deadline = .now + .seconds(60)
     }
 
-    init(received: Data) throws {
-        guard received.count == 32, received.suffix(24).contains(where: { $0 != 0 }) else { throw PhoneError.pairing }
-        let expiry = received.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        let current = Self.milliseconds
-        guard expiry > current, expiry - current <= 65_000 else {
-            throw LabError("手机校验码已过期，请检查两端时间并重新生成。")
-        }
-        bytes = received
-        deadline = .now + .milliseconds(Int64(min(expiry - current, 60_000)))
-    }
-
     func remainingSeconds(at now: ContinuousClock.Instant = .now) -> Int64 {
         guard now < deadline else { return 0 }
         let remaining = now.duration(to: deadline).components
@@ -37,31 +26,29 @@ final class PairingInvitation {
     static let receiptSize = 12 + 4 + PhonePin.size + 16
     let ticket: PairingTicket
     let payload: String
+    let displayName: String
     private var key: SymmetricKey?
 
-    init(ticket: PairingTicket, identity: MacIdentity, address: String, port: UInt16, name: String) throws {
-        guard PhonePin.privateIPv4(address) != nil, port >= 1024, .now < ticket.deadline else { throw PhoneError.pairing }
+    init(bluetooth ticket: PairingTicket, identity: MacIdentity, name: String) throws {
+        guard .now < ticket.deadline else { throw PhoneError.pairing }
         self.ticket = ticket
         let rawKey = try PhoneProof.randomBytes()
         key = SymmetricKey(data: rawKey)
-        var displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        while displayName.utf8.count > 64 { displayName.removeLast() }
-        if displayName.isEmpty || displayName.rangeOfCharacter(from: .controlCharacters.union(.newlines)) != nil {
-            displayName = "Mac"
-        }
+        var trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.utf8.count > 64 { trimmed.removeLast() }
+        displayName = trimmed.isEmpty || trimmed.rangeOfCharacter(from: .controlCharacters.union(.newlines)) != nil
+            ? "Mac" : trimmed
         let fields = [Data(SHA256.hash(data: identity.publicKey)), ticket.bytes, rawKey, Data(displayName.utf8)]
-        payload = "GAQR2:M:\(address):\(port):" + fields.map { $0.base64EncodedString() }.joined(separator: ":")
+        payload = "GAQR2:B:0:0:" + fields.map { $0.base64EncodedString() }.joined(separator: ":")
     }
 
-    func consume(_ receipt: Data, from peer: String, at now: ContinuousClock.Instant = .now) throws -> PhonePin {
-        guard now < ticket.deadline, let key, receipt.count == Self.receiptSize,
-              let source = PhonePin.privateIPv4(peer) else { throw PhoneError.pairing }
+    func consumeBluetooth(_ receipt: Data, ports: BluetoothPorts, at now: ContinuousClock.Instant = .now) throws -> PhonePin {
+        guard now < ticket.deadline, let key, receipt.count == Self.receiptSize else { throw PhoneError.pairing }
         let box = try AES.GCM.SealedBox(combined: receipt)
         let plaintext = try AES.GCM.open(box, using: key, authenticating: Data(payload.utf8))
-        guard plaintext.prefix(4) == source.rawValue else { throw PhoneError.pairing }
-        let pin = try PhonePin(Data(plaintext.dropFirst(4)), address: peer)
+        guard plaintext.prefix(4) == Data(count: 4) else { throw PhoneError.pairing }
         self.key = nil
-        return pin
+        return try PhonePin(bluetooth: Data(plaintext.dropFirst(4)), ports: ports)
     }
 
     func image() -> NSImage? {

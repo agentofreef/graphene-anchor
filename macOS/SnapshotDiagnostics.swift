@@ -1,10 +1,56 @@
 #if LAB_SNAPSHOT_CHECK
+import CryptoKit
 import Darwin
 import Foundation
 import Virtualization
 
 @main
 enum SnapshotDiagnostics {
+    // Exercise the same non-guest page and admission checks without any device,
+    // production identity, or persistent key material.
+    private final class TestVolume: BlockStorage {
+        let key = SymmetricKey(size: .bits256)
+        var stored: Data?
+        var commits = 0
+        var reads = 0
+        func delivery() throws -> BlockDelivery { throw PhoneError.order }
+        func read(offset: UInt64, length: Int) throws -> Data {
+            guard offset == PhoneSnapshotKey.offset, length == PhoneSnapshotKey.pageSize, let stored else {
+                throw PhoneError.order
+            }
+            reads += 1
+            return try AES.GCM.open(AES.GCM.SealedBox(combined: stored), using: key)
+        }
+        func write(offset: UInt64, data: Data) throws {
+            guard offset >= UInt64(PhoneStorage.capacity),
+                  offset + UInt64(data.count) == UInt64(PhoneStorage.slotSize) else { throw PhoneError.order }
+            stored = try AES.GCM.seal(data, using: key).combined
+        }
+        func flush() throws { commits += 1 }
+    }
+
+    private static func checkProtectedKey() throws {
+        let disk = TestVolume()
+        let recipient = try PhoneSnapshotKey.provision(in: disk, check: {})
+        guard disk.commits == 1, disk.reads == 0, disk.stored != nil else { throw PhoneError.order }
+        var permitted = false
+        func check() throws { if !permitted { throw LabError("已撤权") } }
+        try expectRejection("未授权取回快照密钥") {
+            try PhoneSnapshotKey.withRecipient(in: disk, check: check) { _ in fatalError() }
+        }
+        guard disk.reads == 0 else { throw PhoneError.order }
+        permitted = true
+        let recovered = try PhoneSnapshotKey.withRecipient(in: disk, check: check) { key in
+            guard key.publicKey.rawRepresentation == recipient.rawRepresentation else { throw PhoneError.order }
+        }
+        guard disk.reads == 1, recovered.rawRepresentation == recipient.rawRepresentation else { throw PhoneError.order }
+        try expectRejection("取回时撤权") {
+            try PhoneSnapshotKey.withRecipient(in: disk, check: check) { _ in permitted = false }
+        }
+        let next = try PhoneSnapshotKey.provision(in: disk, check: {})
+        guard next.rawRepresentation != recipient.rawRepresentation else { throw PhoneError.order }
+        print("通过：快照密钥只写入加密盘的保留页，恢复前和恢复中检查授权。")
+    }
     private final class InactiveStorage: BlockStorage {
         func delivery() throws -> BlockDelivery { throw PhoneError.order }
         func read(offset: UInt64, length: Int) throws -> Data { throw PhoneError.order }
@@ -136,6 +182,15 @@ enum SnapshotDiagnostics {
                 try checkSocket(interrupt: true)
                 exit(1)
             }
+            guard MachineStore.guestCPUCount == 8, MachineStore.guestMemorySize == 16 << 30,
+                  try SessionSnapshot.requiredCapacity(for: MachineStore.guestMemorySize) == 20 << 30,
+                  MachineStore.guestSnapshotCapacity == 20 << 30 else {
+                throw LabError("客机配置与快照容量不匹配。")
+            }
+            for size in [UInt64(0), 1, MachineStore.guestMemorySize + UInt64(getpagesize()), .max] {
+                try expectRejection("无效快照容量") { try SessionSnapshot.requiredCapacity(for: size) }
+            }
+            try checkProtectedKey()
             try checkSocket(interrupt: false)
             try checkInterruptedOwner()
             try check("同一会话两轮保存、读取与丢弃") { snapshot, first in

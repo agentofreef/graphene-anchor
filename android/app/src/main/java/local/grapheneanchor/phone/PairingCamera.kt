@@ -101,7 +101,7 @@ class PairingCamera : Activity() {
     companion object {
         const val TOKEN = "local.grapheneanchor.phone.SCAN_TOKEN"
         private const val CAMERA_REQUEST = 1
-        private const val NO_PERMISSION = "未获得相机权限，请允许相机访问或选择「校验码登录」"
+        private const val NO_PERMISSION = "请允许相机访问后重新扫码。"
     }
 
     private val power by lazy { checkNotNull(getSystemService(PowerManager::class.java)) }

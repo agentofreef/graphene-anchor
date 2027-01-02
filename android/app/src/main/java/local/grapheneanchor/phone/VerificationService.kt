@@ -1,23 +1,20 @@
 package local.grapheneanchor.phone
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.RouteInfo
-import android.net.nsd.NsdManager
 import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
@@ -25,8 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock.elapsedRealtime
 import android.os.UserManager
-import java.net.Inet4Address
-import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.FutureTask
 import kotlin.concurrent.thread
 
@@ -42,11 +38,24 @@ internal class VerificationService : Service() {
         private const val UNTIL = "until"
         private const val REQUIRE_CONTINUE = "require_continue"
 
-        fun notificationsEnabled(context: Context) = runCatching {
+        val bluetoothPermissions get() = arrayOf(
+            Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE
+        )
+
+        fun bluetoothGranted(context: Context) = bluetoothPermissions.all {
+            context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+
+        fun countdownChannel(manager: NotificationManager) = manager.getNotificationChannel(CHANNEL)
+
+        fun ensureCountdownChannel(context: Context) {
             val manager = checkNotNull(context.getSystemService(NotificationManager::class.java))
-            manager.areNotificationsEnabled() && !manager.areNotificationsPaused() &&
-                manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
-        }.getOrDefault(false)
+            if (countdownChannel(manager) == null) {
+                manager.createNotificationChannel(NotificationChannel(CHANNEL, "后台验证倒计时", NotificationManager.IMPORTANCE_LOW))
+            }
+        }
+
+        fun notificationsEnabled(context: Context) = StartupChecks.notificationsAllowed(context) == true
     }
 
     inner class LocalBinder : Binder() {
@@ -57,13 +66,13 @@ internal class VerificationService : Service() {
         fun focused(): Boolean
         fun changed()
         fun disconnected()
+        fun registrationRevoked()
         fun unavailable(reason: String)
     }
 
     private val power by lazy { checkNotNull(getSystemService(PowerManager::class.java)) }
     private val user by lazy { checkNotNull(getSystemService(UserManager::class.java)) }
     private val keyguard by lazy { checkNotNull(getSystemService(KeyguardManager::class.java)) }
-    private val connectivity by lazy { checkNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val restrictions by lazy { getSharedPreferences("verification", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val expire = Runnable { invalidate() }
@@ -79,14 +88,25 @@ internal class VerificationService : Service() {
     val backgroundStarting get() = requested != null
     var backgroundProblem: String? = null
         private set
-    private var watchingNetwork = false
+    @Volatile private var ble: BluetoothLink? = null
     @Volatile private var visible = false
     @Volatile var server: ApprovalServer? = null
         private set
     val registry by lazy { ClientRegistry(filesDir) }
     var observer: Observer? = null
-    @Volatile var lan: Pair<Network, String>? = null
-        private set
+    val mode = ApprovalServer.mode
+    private var waitingForScan = false
+    private var waiting = ConnectionState(mode, ConnectionStatus.STARTING)
+    val connection: ConnectionState
+        get() {
+            if (server == null) return waiting
+            val status = when {
+                server?.pin == null -> ConnectionStatus.STARTING
+                mode == ConnectionMode.BLUETOOTH && !waitingForScan && ble?.ready != true -> ConnectionStatus.STARTING
+                else -> ConnectionStatus.READY
+            }
+            return ConnectionState(mode, status)
+        }
     var requiresContinue = false
         private set
 
@@ -104,13 +124,6 @@ internal class VerificationService : Service() {
         }
     }
 
-    private val networkEvents = object : ConnectivityManager.NetworkCallback() {
-        override fun onLost(network: Network) = checkNetwork(network)
-        override fun onAvailable(network: Network) = checkNetwork()
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = checkNetwork()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = checkNetwork()
-    }
-
     override fun onCreate() {
         super.onCreate()
         requiresContinue = restrictions.getBoolean(REQUIRE_CONTINUE, false)
@@ -121,7 +134,6 @@ internal class VerificationService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_USER_BACKGROUND)
         }, RECEIVER_NOT_EXPORTED)
-        watchingNetwork = runCatching { connectivity.registerDefaultNetworkCallback(networkEvents) }.isSuccess
     }
 
     override fun onBind(intent: Intent) = LocalBinder()
@@ -149,59 +161,140 @@ internal class VerificationService : Service() {
         return false
     }
 
-    private fun available(): Boolean {
-        val active = server ?: return false
-        val network = lan
-        val valid = (network == null || network == currentLan()) && validMode(active)
-        if (!valid) mainExecutor.execute { if (server === active) invalidate() }
-        return valid
+    private fun available(active: ApprovalServer? = server): Boolean {
+        if (active == null || server !== active) return false
+        // start() consumes ScanHandoff while preparing the identity, before advertising.
+        // Only an actually ready link can hand over sockets or confirm a proof.
+        val transportValid = when (mode) {
+            ConnectionMode.BLUETOOTH -> bluetoothGranted(this) && ble?.failed != true
+            ConnectionMode.LOOPBACK -> true
+        }
+        val valid = transportValid && validMode(active)
+        if (!valid) mainExecutor.execute {
+            if (server !== active) return@execute
+            if (!transportValid) connectionFailed(getString(R.string.ble_failed))
+            else invalidate()
+        }
+        return valid && server === active
     }
 
-    private fun confirmAvailable() = FutureTask {
-        available() && (server?.backgroundUntil != null || focused())
+    private fun confirmAvailable(active: ApprovalServer) = FutureTask {
+        available(active) && (!active.bluetooth || ble?.ready == true) &&
+            (active.backgroundUntil != null || focused())
     }.also { mainExecutor.execute(it) }
 
+    private fun bluetoothBlock(): ConnectionStatus? = runCatching {
+        when {
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) -> ConnectionStatus.UNSUPPORTED
+            !bluetoothGranted(this) -> ConnectionStatus.NEEDS_PERMISSION
+            getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled != true -> ConnectionStatus.BLUETOOTH_OFF
+            else -> null
+        }
+    }.getOrDefault(ConnectionStatus.UNSUPPORTED)
+
     fun show(scanToken: String? = null) {
-        if (!focused() || requiresContinue) {
+        if (!focused() || requiresContinue || waiting.status == ConnectionStatus.FAILED) {
             ScanHandoff.discard(scanToken)
             return
         }
-        if (scanToken != null && (server != null || lan == null)) {
+        if (scanToken != null && (server != null || mode != ConnectionMode.BLUETOOTH)) {
             ScanHandoff.discard(scanToken)
             return invalidate()
         }
         visible = true
-        if (server != null) {
-            if (!available()) invalidate()
+        val active = server
+        if (active != null) {
+            available(active)
             return
         }
-        if (lan != null && lan != currentLan()) {
-            ScanHandoff.discard(scanToken)
-            lan = null
-            return invalidate()
-        }
-        val selected = lan
-        val pairingLan = selected?.let { (network, address) ->
-            PairingLan(network, privateAddress(address), { checkNotNull(getSystemService(NsdManager::class.java)) }) { peer ->
-                selected == currentLan() && directlyConnected(network, peer)
+        if (mode == ConnectionMode.BLUETOOTH) {
+            bluetoothBlock()?.let {
+                waiting = ConnectionState(mode, it)
+                ScanHandoff.discard(scanToken)
+                return
             }
         }
-        val next = ApprovalServer(filesDir, selected?.second ?: "127.0.0.1", pairingLan, scanToken,
-            registry, ::available, ::confirmAvailable) {
-            mainExecutor.execute { update() }
+        waiting = ConnectionState(mode, ConnectionStatus.STARTING)
+        try {
+            startServer(scanToken)
+        } catch (_: Exception) {
+            ScanHandoff.discard(scanToken)
+            connectionFailed(getString(R.string.connection_failed))
         }
+    }
+
+    private fun startServer(scanToken: String?) {
+        lateinit var next: ApprovalServer
+        next = ApprovalServer(
+            directory = filesDir, scanToken = scanToken, registry = registry,
+            available = { available(next) }, confirmAvailable = { confirmAvailable(next) },
+            changed = { mainExecutor.execute { if (server === next) serverChanged(next) } }
+        )
         server = next
         next.start()
     }
 
-    private fun directlyConnected(network: Network, peer: InetAddress): Boolean {
-        if (peer !is Inet4Address || !peer.isSiteLocalAddress) return false
-        val link = connectivity.getLinkProperties(network) ?: return false
-        if (link.linkAddresses.any { it.address == peer }) return false
-        val routes = link.routes.filter { it.matches(peer) }
-        val longest = routes.maxOfOrNull { it.destination.prefixLength } ?: return false
-        return longest > 0 && routes.filter { it.destination.prefixLength == longest }.all {
-            it.type == RouteInfo.RTN_UNICAST && !it.hasGateway() && it.`interface` == link.interfaceName
+    private fun serverChanged(active: ApprovalServer) {
+        if (active.pin == null) return connectionFailed(active.screens().firstOrNull()?.status
+            ?: getString(R.string.connection_failed))
+        val window = active.pairing
+        if (window != null && !window.supportsTransport(active.bluetooth)) {
+            return connectionFailed(getString(R.string.scan_changed))
+        }
+        // Scanning switches to a camera activity and ends the old foreground
+        // service. Advertise an unbound phone only after its QR receipt exists,
+        // so the Mac cannot cache a stale GATT instance before the scan.
+        waitingForScan = active.bluetooth && window == null && active.canRequestSettings() &&
+            runCatching { registry.devices().isEmpty() }.getOrElse { return invalidate() }
+        if (waitingForScan) {
+            val previous = ble
+            ble = null
+            previous?.transport?.close()
+            return update()
+        }
+        if (active.bluetooth && ble == null) {
+            if (active.backgroundUntil != null || !visible || !focused()) return invalidate()
+            try {
+                val link = BluetoothLink(active)
+                ble = link
+                link.transport.start()
+            } catch (_: Exception) {
+                return connectionFailed(getString(R.string.ble_failed))
+            }
+        }
+        update()
+    }
+
+    private inner class BluetoothLink(private val active: ApprovalServer) {
+        val transport = BleTransport(this@VerificationService, ::metadata, ::accept, active::bleDisconnected,
+            ::fail, ::readyChanged)
+        @Volatile private var wasReady = false
+        @Volatile private var stopped = false
+        val failed get() = stopped || (wasReady && !transport.ready)
+        val ready get() = !stopped && transport.ready
+
+        // A timed window keeps its established streams only, even when the UI returns.
+        private fun accepting() = ble === this && server === active && visible && active.backgroundUntil == null &&
+            ready && available(active)
+
+        private fun metadata(psm: Int, nonce: ByteArray): ByteArray? =
+            if (accepting()) active.bleMetadata(psm, nonce) else null
+
+        private fun accept(link: BleConnection, data: Boolean, socket: Socket) {
+            if (accepting()) active.acceptBle(link, data, socket) else runCatching { socket.close() }
+        }
+
+        private fun fail(reason: String) {
+            stopped = true
+            mainExecutor.execute {
+                if (ble === this && server === active) connectionFailed(reason.ifBlank { getString(R.string.ble_failed) })
+            }
+        }
+
+        private fun readyChanged() {
+            if (transport.ready) wasReady = true
+            if (failed) return fail(getString(R.string.ble_failed))
+            mainExecutor.execute { if (ble === this && server === active) update() }
         }
     }
 
@@ -217,32 +310,40 @@ internal class VerificationService : Service() {
         if (visible) observer?.changed()
     }
 
-    fun currentLan(): Pair<Network, String>? = runCatching {
-        if (!watchingNetwork) return null
-        val network = connectivity.activeNetwork ?: return null
-        val caps = connectivity.getNetworkCapabilities(network) ?: return null
-        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
-        val address = connectivity.getLinkProperties(network)?.linkAddresses?.map { it.address }
-            ?.singleOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress ?: return null
-        network to address
-    }.getOrNull()
-
-    private fun checkNetwork(lost: Network? = null) = mainExecutor.execute {
-        val previous = lan ?: return@execute
-        if (lost == previous.first || previous != currentLan()) {
-            lan = null
-            invalidate()
-        }
+    private fun connectionFailed(reason: String) {
+        disconnect()
+        waiting = mode.afterFailure(reason, ::bluetoothBlock)
+        observer?.disconnected()
     }
 
-    fun selectNetwork(network: Pair<Network, String>?) {
-        disconnect()
-        lan = network
+    // Retrying the fixed transport must never change it, even when idle.
+    fun selectMode(selected: ConnectionMode): Boolean {
+        if (selected != mode || !focused() || requiresContinue || backgroundStarting) return false
+        val active = server
+        if (active != null) {
+            // Serialize the final idle check with ApprovalServer's session admission.
+            synchronized(active) {
+                if (active.backgroundUntil != null || (active.pin != null && !active.canRequestSettings())) return false
+                disconnect()
+            }
+        } else disconnect()
+        waiting = ConnectionState(mode, ConnectionStatus.STARTING)
+        return true
     }
 
     fun revoke(label: String) {
-        registry.revoke(label, { server?.invalidateDevice(label) }) {
-            mainExecutor.execute { if (focused()) observer?.changed() }
+        registry.revoke(label, { server?.invalidateDevice(label) }) { removed ->
+            mainExecutor.execute {
+                // The first invalidation sees PENDING. Retire the old GATT
+                // service once the asynchronous last registration is gone.
+                if (removed && server?.bluetooth == true &&
+                    runCatching { registry.devices().isEmpty() }.getOrDefault(true)) {
+                    disconnect()
+                }
+                if (!focused()) return@execute
+                observer?.changed()
+                if (removed) observer?.registrationRevoked()
+            }
         }
     }
 
@@ -296,8 +397,7 @@ internal class VerificationService : Service() {
         }
         try {
             check(elapsedRealtime() < pending.deadline && focused() && available())
-            val manager = checkNotNull(getSystemService(NotificationManager::class.java))
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "后台验证倒计时", NotificationManager.IMPORTANCE_LOW))
+            ensureCountdownChannel(this)
             check(notificationsEnabled(this))
             val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             val stop = terminate ?: PendingIntent.getBroadcast(this, 0, Intent(STOP).setPackage(packageName),
@@ -386,6 +486,7 @@ internal class VerificationService : Service() {
         if (!requiresContinue || !focused() || server != null) return
         restrictions.edit().remove(REQUIRE_CONTINUE).apply()
         requiresContinue = false
+        waiting = ConnectionState(mode, ConnectionStatus.STARTING)
     }
 
     private fun holdCpu(until: Long): Boolean = runCatching {
@@ -414,11 +515,15 @@ internal class VerificationService : Service() {
 
     fun disconnect() {
         visible = false
+        waitingForScan = false
         backgroundProblem = null
         val previous = server
         server = null
+        val link = ble
+        ble = null
         if (previous?.backgroundUntil != null || cpu != null) requiresContinue = true
         previous?.stop()
+        if (link != null) runCatching { link.transport.close() }
         if (requiresContinue || requested != null) stopTimer()
     }
 
@@ -433,7 +538,6 @@ internal class VerificationService : Service() {
     override fun onDestroy() {
         observer = null
         disconnect()
-        if (watchingNetwork) connectivity.unregisterNetworkCallback(networkEvents)
         unregisterReceiver(invalidations)
         super.onDestroy()
     }

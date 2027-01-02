@@ -12,16 +12,21 @@ android {
     namespace = "local.grapheneanchor.phone"
     compileSdk = 36
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "local.grapheneanchor.phone"
         minSdk = 36
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.0.1"
     }
 }
 
 dependencies {
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("com.google.zxing:core:3.6.0")
+    testImplementation("junit:junit:4.13.2")
 }

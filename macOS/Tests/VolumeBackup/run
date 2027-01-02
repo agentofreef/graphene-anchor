@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "$PWD/.volume-backup.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+export TMPDIR="$stage"
+sources=(../../{Machine,EncryptedDisk,Phone*,BlockBridge,VolatilePlatform,RuntimeGuard}.swift
+         ../../CryptoService/SessionDisk.swift ../../VolumeBackup{,Files}.swift ../../Backup{Lifecycle,Job}.swift)
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+    -D LAB_INSTALLER -D LAB_VOLUME_BACKUP_TESTS \
+    "${sources[@]}" Tests.swift -o "$stage/tests"
+"$stage/tests" "$stage"
+# Exercise process death immediately before the exclusive rename, bypassing deinit.
+mkdir "$stage/crash"
+status=0
+"$stage/tests" "$stage/crash" --interrupt || status=$?
+[[ $status == 71 ]]
+shopt -s nullglob
+staging=("$stage"/crash/target/Restore-*)
+bundles=("$stage"/crash/target/Workspace*.bundle)
+[[ ${#staging[@]} == 1 && ${#bundles[@]} == 1 && -f "${staging[0]}/System.ga05" ]]
+[[ ! -e "${staging[0]}/Settings.json" ]]
+echo "Crash left the staged disk quarantined without plaintext settings"
+mkdir "$stage/interrupted"
+status=0
+"$stage/tests" "$stage/interrupted" --after-rename || status=$?
+[[ $status == 72 ]]
+incomplete=("$stage"/interrupted/target/Workspace-*.bundle)
+[[ ${#incomplete[@]} == 1 && -f "${incomplete[0]}/System.ga05" && ! -e "${incomplete[0]}/Settings.json" ]]
+echo "Interrupted publication left no usable configuration"

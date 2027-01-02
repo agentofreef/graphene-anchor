@@ -16,10 +16,18 @@ protocol RuntimeAuthorization: AnyObject {
 }
 
 final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
-    static let period = Duration.seconds(2)
-    static let responseLimit = Duration.seconds(1)
+    static let period = PhoneTiming.period
+    static let responseLimit = PhoneTiming.responseLimit
     let queue = DispatchQueue(label: "lab.phone", qos: .userInteractive)
     private var session: PhoneSession?
+    // Survives reset and close. A stale caller must never reach a new header,
+    // even if both approvals have the same epoch and manifest.
+    private var usedForBackup = false
+
+    struct FileRequester {
+        let connected: () -> Bool
+        let cancelled: @MainActor () -> Void
+    }
 
     static func groupedVerificationCode(_ raw: String) -> String? {
         guard raw.count == 8, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
@@ -59,6 +67,7 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
 
     func connect(pin: PhonePin, workspace: Data, permission: PhonePermission = .diagnostic,
                  manifest: Data = Data(), requiring expected: UUID? = nil,
+                 requester: FileRequester? = nil,
                  prompt: @escaping @MainActor (String) -> Void,
                  approved: @escaping @MainActor () -> Void, rejected: @escaping @MainActor (String) -> Void) {
         let epoch = PhonePower.shared.join(self, requiring: expected)
@@ -67,23 +76,56 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
                 DispatchQueue.main.async { rejected("主机状态已改变，请重新发起请求。") }
                 return
             }
-            guard session == nil else {
-                DispatchQueue.main.async { rejected("上次授权尚未结束。") }
-                return
-            }
-            let identity: MacIdentity
-            do { identity = try MacIdentity.load(pin: pin) }
-            catch {
+            let connection: PhoneSession
+            do {
+                connection = try associate {
+                    try PhoneSession(queue: queue, pin: pin, workspace: workspace, permission: permission,
+                                     identity: MacIdentity.load(pin: pin), epoch: epoch, manifest: manifest,
+                                     prompt: prompt, approved: approved)
+                }
+            } catch {
                 DispatchQueue.main.async { rejected(error.localizedDescription) }
                 return
             }
-            let connection = PhoneSession(queue: queue, pin: pin, workspace: workspace, permission: permission,
-                                          identity: identity, epoch: epoch, manifest: manifest, prompt: prompt, approved: approved)
-            session = connection
+            connection.requester = requester
             connection.onLoss = { reason, _, _ in DispatchQueue.main.async { rejected(reason) } }
-            connection.onClose = { [weak self] in self?.session = nil }
             connection.start()
         }
+    }
+
+    private func associate(_ create: () throws -> PhoneSession) throws -> PhoneSession {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard session == nil else { throw LabError("上次授权尚未结束。") }
+        guard !usedForBackup else { throw PhoneError.order }
+        let connection = try create()
+        usedForBackup = connection.permission.isBackup
+        session = connection
+        connection.onClose = { [weak self] in self?.session = nil }
+        return connection
+    }
+
+    private func backupSession(_ request: PhoneBackupManifest, epoch: UUID) throws -> PhoneSession {
+        guard let session, session.epoch == epoch, session.matchesBackup(request) else { throw PhoneError.order }
+        return session
+    }
+
+    func takeBackupMetadata(_ request: PhoneBackupManifest, epoch: UUID) throws -> Data {
+        try Task.checkCancellation()
+        return try queue.sync { try backupSession(request, epoch: epoch).takeBackupMetadata() }
+    }
+
+    func requireBackup(_ request: PhoneBackupManifest, epoch: UUID) throws {
+        try Task.checkCancellation()
+        try queue.sync {
+            _ = try backupSession(request, epoch: epoch)
+            try Task.checkCancellation()
+        }
+    }
+
+    // The caller stages and checks the entire archive outside the power lock.
+    func publishBackup(_ request: PhoneBackupManifest, epoch: UUID, _ commit: () throws -> Void) throws {
+        try Task.checkCancellation()
+        try queue.sync { try backupSession(request, epoch: epoch).publishBackup(commit) }
     }
 
     func diskLink(for volume: Data) throws -> PhoneBlockLink {
@@ -96,9 +138,49 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
         }
     }
 
+    // ID of the live, independently approved disk session. Never reusable
+    // across boot, recovery, a different volume, or a pairing change.
+    func runningHeaderHash(volume: Data, epoch: UUID) throws -> Data {
+        try queue.sync {
+            guard let session, session.epoch == epoch, session.valid, session.allowsNewWork,
+                  session.permission.isOpeningDisk, session.diskLink?.volume == volume,
+                  let hash = session.headerHash else { throw PhoneError.order }
+            return hash
+        }
+    }
+
+    func permitsOperation(_ permission: PhonePermission, digest: Data, epoch: UUID) -> Bool {
+        queue.sync {
+            guard let session, permission.isWorkspaceOperation, session.permission == permission,
+                  session.epoch == epoch, session.valid, session.allowsNewWork else { return false }
+            return session.scope == digest
+        }
+    }
+
+    // Serialize only the final local publish with both operation denial and
+    // epoch revocation. Bulk reads, writes, and fsync stay outside these locks.
+    func publishExport(_ digest: Data, epoch: UUID, _ commit: () throws -> Void) throws {
+        try queue.sync {
+            guard let session, session.permission == .exportFromGuest,
+                  session.epoch == epoch, session.scope == digest, session.valid, session.allowsNewWork else {
+                throw PhoneError.order
+            }
+            try session.publishExport(commit)
+        }
+    }
+
     var isValid: Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         return session?.valid == true
+    }
+
+    // Read the current proof state without synchronously waiting on the VM queue from SwiftUI.
+    func verificationStatus() async -> PhoneVerificationStatus? {
+        await withCheckedContinuation { reply in
+            queue.async { [self] in
+                reply.resume(returning: session?.valid == true ? session?.displayStatus : nil)
+            }
+        }
     }
 
     var canActivate: Bool {
@@ -107,7 +189,7 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
     }
 
     func arm(onLoss: @escaping AuthorizationLoss) -> Bool {
-        guard isValid, let session, session.allowsNewWork, session.permission == .openVolume else { return false }
+        guard isValid, let session, session.allowsNewWork, session.permission.isOpeningDisk else { return false }
         session.onLoss = onLoss
         return true
     }
@@ -130,6 +212,7 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
 
     func reset() {
         dispatchPrecondition(condition: .onQueue(queue))
+        if session?.pendingProtectedApproval == true { return revoke() }
         session?.close()
     }
 
@@ -141,38 +224,37 @@ final class PhoneAuthorization: RuntimeAuthorization, @unchecked Sendable {
             session.prepareMacInfo()
         }
     }
-}
 
-enum PhoneTLS {
-    static func connection(pin: PhonePin, port: NWEndpoint.Port, queue: DispatchQueue) -> NWConnection {
-        let tls = NWProtocolTLS.Options()
-        let options = tls.securityProtocolOptions
-        sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
-        sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
-        sec_protocol_options_set_tls_resumption_enabled(options, false)
-        sec_protocol_options_set_tls_tickets_enabled(options, false)
-        sec_protocol_options_set_verify_block(options, { _, peer, complete in
-            let trust = sec_trust_copy_ref(peer).takeRetainedValue()
-            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-                  let leaf = chain.first else { return complete(false) }
-            complete(pin.matchesCertificate(SecCertificateCopyData(leaf) as Data))
-        }, queue)
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        return NWConnection(host: pin.host, port: port, using: NWParameters(tls: tls, tcp: tcp))
+    func libraryReady(epoch: UUID) throws {
+        try queue.sync {
+            guard let session, session.epoch == epoch, session.permission == .presence,
+                  session.bindingStore != nil else { throw PhoneError.order }
+            try session.prepareContinuation()
+        }
     }
 
-    static func binding(_ connection: NWConnection) throws -> Data {
-        let label = "EXPORTER-Channel-Binding"
-        guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
-              let binding = sec_protocol_metadata_create_secret(tls.securityProtocolMetadata, label.utf8.count, label, 32)
-        else { throw PhoneError.binding }
-        return Data(binding as DispatchData)
+    // The data channel can be live for seconds before VZ finishes restoring.
+    // Only the running workspace, or an installer that has started, can opt in.
+    func workspaceRunning(volume: Data, epoch: UUID) throws {
+        try queue.sync {
+            guard let session, session.epoch == epoch, session.permission.isOpeningDisk,
+                  session.diskLink?.volume == volume else { throw PhoneError.order }
+            try session.prepareContinuation()
+        }
+    }
+
+    func installationStarted(on link: PhoneBlockLink) {
+        queue.async { [self] in
+            guard let session, session.diskLink === link, session.permission.isCreatingDisk else { return }
+            do { try session.prepareContinuation() }
+            catch { session.reject(error.localizedDescription) }
+        }
     }
 }
 
 private final class PhoneSession {
-    private enum Stage { case connecting, approval, response, idle, closed }
+    private enum Stage { case preparing, connecting, approval, response, checking, idle, closed }
+    private enum Readiness { case pending, established, queued(Data), awaitingProof, confirmed }
     private let queue: DispatchQueue
     private let pin: PhonePin
     private let identity: MacIdentity
@@ -189,20 +271,57 @@ private final class PhoneSession {
     private var approved: (@MainActor () -> Void)?
     var onLoss: AuthorizationLoss?
     var onClose: (() -> Void)?
+    var requester: PhoneAuthorization.FileRequester?
     var bindingStore: MachineStore?
     private var proof: PhoneProof?
+    private var crypto: PhoneCryptoClient?
+    private var ticket: Data?
     private(set) var verified = 0
+    private(set) var displayStatus: PhoneVerificationStatus?
     private var approvalPending = false
-    private var stage = Stage.connecting
+    private var backupDelivered = false
+    private var stage = Stage.preparing
     private var next = ContinuousClock.now
     private var deadline = ContinuousClock.now
     private var lastVerifiedStart: ContinuousClock.Instant?
     private var macInfo: Data?
+    private var readiness = Readiness.pending
+    var headerHash: Data? { proof.map { Data(SHA256.hash(data: $0.header)) } }
+    var scope: Data { workspace }
+    var pendingProtectedApproval: Bool { permission.locksOnDenial && approved != nil && proof != nil }
+
+    func matchesBackup(_ request: PhoneBackupManifest) -> Bool {
+        permission.isBackup && permission == request.permission && workspace == request.digest &&
+            manifest == request.bytes && verified > 0 && valid && allowsNewWork
+    }
+
+    func takeBackupMetadata() throws -> Data {
+        var result: Data?
+        try PhonePower.shared.publish(epoch, until: deadline) {
+            result = try proof?.takeBackupMetadata()
+        }
+        guard let result else { throw PhoneError.order }
+        backupDelivered = true
+        return result
+    }
+
+    func publishBackup(_ commit: () throws -> Void) throws {
+        guard backupDelivered else { throw PhoneError.order }
+        try PhonePower.shared.publish(epoch, until: deadline) {
+            // A throwing rename may already have changed the destination.
+            backupDelivered = false
+            try commit()
+        }
+    }
+
+    func publishExport(_ commit: () throws -> Void) throws {
+        try PhonePower.shared.publish(epoch, until: deadline, commit)
+    }
 
     init(queue: DispatchQueue, pin: PhonePin, workspace: Data, permission: PhonePermission,
          identity: MacIdentity, epoch: UUID, manifest: Data,
          prompt: @escaping @MainActor (String) -> Void,
-         approved: @escaping @MainActor () -> Void) {
+         approved: @escaping @MainActor () -> Void) throws {
         self.queue = queue
         self.pin = pin
         self.identity = identity
@@ -214,16 +333,20 @@ private final class PhoneSession {
         self.prompt = prompt
         self.approved = approved
         timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        connection = PhoneTLS.connection(pin: pin, port: 39443, queue: queue)
+        connection = try PhoneTLS.connection(pin: pin, port: 39443, queue: queue)
     }
 
     var valid: Bool {
-        PhonePower.shared.accepts(epoch) && (stage == .idle || stage == .response) && approved == nil && ContinuousClock.now < deadline &&
+        PhonePower.shared.accepts(epoch) && (stage == .idle || stage == .response || stage == .checking) && approved == nil && ContinuousClock.now < deadline &&
             (!permission.needsData || diskLink?.live == true)
     }
 
     var allowsNewWork: Bool {
-        proof?.continuationDeadline == nil && PhoneContinuationGroup.shared.allowsNewWork(in: epoch)
+        guard proof?.continuationDeadline == nil else { return false }
+        if permission.isBackup {
+            return PhoneContinuationGroup.shared.allowsBackup(peer, header: proof?.header, permission: permission)
+        }
+        return PhoneContinuationGroup.shared.allowsNewWork(in: epoch)
     }
 
     var canActivate: Bool {
@@ -233,13 +356,78 @@ private final class PhoneSession {
     func establish() throws {
         guard let proof, verified > 0 else { throw PhoneError.order }
         try PhoneContinuationGroup.shared.establish(peer, header: proof.header)
+        if case .pending = readiness { readiness = .established }
+    }
+
+    func prepareContinuation() throws {
+        guard case .established = readiness, valid, allowsNewWork, afterProof.isEmpty,
+              permission.permitsContinuation, let headerHash else { throw PhoneError.order }
+        let body = Data("RDY1".utf8) + headerHash
+        let signature = try identity.sign(body)
+        guard (8...72).contains(signature.count), valid else { throw PhoneError.binding }
+        readiness = .queued(body + Data([UInt8(signature.count)]) + signature)
+    }
+
+    private func envelope(_ request: Data) throws -> Data {
+        var prefix = Data()
+        if let macInfo, allowsNewWork {
+            guard permission == .presence, verified > 0, bindingStore != nil else { throw PhoneError.order }
+            self.macInfo = nil
+            prefix = macInfo
+        }
+        if case .queued(let receipt) = readiness {
+            guard verified > 0, valid, allowsNewWork else { throw PhoneError.order }
+            prefix.append(receipt)
+            readiness = .awaitingProof
+        }
+        return prefix.isEmpty ? request : prefix + request
     }
 
     func start() {
-        deadline = .now + .seconds(5)
+        deadline = .now + .seconds(12)
         timer.setEventHandler { [weak self] in self?.tick() }
         schedule()
         timer.activate()
+        guard permission.isLocalDisk else { return connectControl() }
+        let callback = queue
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let service = try PhoneCryptoClient { [weak self] in
+                    callback.async { [weak self] in self?.reject("独立加解密服务已断开，必须重新授权。") }
+                }
+                callback.async { [weak self] in
+                    guard let self, stage == .preparing else { return service.invalidate() }
+                    prepareTicket(service)
+                }
+            } catch {
+                callback.async { [weak self] in self?.reject(error.localizedDescription) }
+            }
+        }
+    }
+
+    private func prepareTicket(_ service: PhoneCryptoClient) {
+        crypto = service
+        do {
+            try service.requestTicket { [weak self] id in
+                self?.queue.async { [weak self] in
+                    guard let self, stage == .preparing else { return }
+                    guard let id, id.count == 32 else { return reject(PhoneError.binding.rawValue) }
+                    ticket = id
+                    connectControl()
+                }
+            }
+        } catch { reject(error.localizedDescription) }
+    }
+
+    private func connectControl() {
+        guard stage == .preparing, ContinuousClock.now < deadline, PhonePower.shared.accepts(epoch), allowsNewWork,
+              permission.isLocalDisk == (ticket != nil) else { return reject(PhoneError.order.rawValue) }
+        stage = .connecting
+        // Initial radio pairing can require a system confirmation. No disk
+        // authorization exists yet. Established proof deadlines do not change.
+        let pairing = pin.isBluetooth && (permission == .pair || permission == .presence)
+        deadline = .now + .seconds(pairing ? 30 : 5)
+        schedule()
         connection.stateUpdateHandler = { [weak self] state in
             guard let self, stage != .closed else { return }
             switch state {
@@ -254,11 +442,14 @@ private final class PhoneSession {
     private func handshakeComplete() {
         guard PhonePower.shared.accepts(epoch), allowsNewWork, stage == .connecting, ContinuousClock.now < deadline else { return reject(PhoneError.binding.rawValue) }
         do {
-            let request = try PhoneProof(pin: pin, workspace: workspace, binding: PhoneTLS.binding(connection),
-                                         permission: permission, identity: identity, manifest: manifest)
+            let request = try PhoneProof(pin: pin, workspace: workspace, binding: PhoneTLS.binding(connection, bluetooth: pin.isBluetooth),
+                                         permission: permission, identity: identity, manifest: manifest, sessionID: ticket)
+            ticket = nil
+            guard PhonePower.shared.accepts(epoch), allowsNewWork, ContinuousClock.now < deadline else { throw PhoneError.order }
             guard let displayCode = PhoneAuthorization.groupedVerificationCode(request.code) else {
                 return reject("核对码无效，已取消请求。")
             }
+            guard try requesterStillWaiting() else { return }
             try PhoneContinuationGroup.shared.admit(peer, header: request.header, permission: permission)
             proof = request
             stage = .approval
@@ -270,8 +461,23 @@ private final class PhoneSession {
         } catch { reject(error.localizedDescription) }
     }
 
+    // Check again after TLS and signing, before sending anything to approve.
+    // After submission all denial, timeout and disconnect rules still apply.
+    private func requesterStillWaiting() throws -> Bool {
+        guard let requester else { return true }
+        guard stage == .connecting, proof == nil, permission == .importToGuest || permission == .exportFromGuest
+        else { throw PhoneError.order }
+        if requester.connected() { return true }
+        close()
+        DispatchQueue.main.async { requester.cancelled() }
+        return false
+    }
+
     private func schedule() {
-        let wake = stage == .idle ? min(next, deadline) : deadline
+        var wake = stage == .idle ? min(next, deadline) : deadline
+        if stage == .approval, requester != nil {
+            wake = min(wake, ContinuousClock.now + .milliseconds(250))
+        }
         timer.schedule(deadline: .now() + max(0, (wake - .now) / .seconds(1)))
     }
 
@@ -279,26 +485,20 @@ private final class PhoneSession {
         guard stage != .closed else { return }
         guard PhonePower.shared.accepts(epoch) else { return reject("主机授权已失效") }
         let now = ContinuousClock.now
+        if stage == .preparing && now >= deadline { return reject("独立加解密服务启动超时。请重新发起请求。") }
         guard now < deadline else { return reject(stage == .approval ? "手机审批超时" : "手机验证超时") }
+        if stage == .approval, requester?.connected() == false {
+            return reject("文件请求已中断，工作区已锁定。")
+        }
         if stage == .idle, now >= next { challenge() }
         else { schedule() }
     }
 
     func prepareMacInfo() {
         guard !pin.isSimulator, permission == .presence, verified > 0, valid else { return }
-        let local: String?
-        if case let .hostPort(.ipv4(address), _) = connection.currentPath?.localEndpoint {
-            local = address.rawValue.map(String.init).joined(separator: ".")
-        } else {
-            local = nil
-        }
         let callback = queue
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            var fields = MacInfoCollector.collect()
-            if let local {
-                fields["ip"] = local
-                fields["mac"] = MacInfoCollector.macAddress(for: local)
-            }
+            let fields = MacInfoCollector.collect()
             guard let frame = try? MacInfoFrame.encode(fields) else { return }
             callback.async { [weak self] in
                 guard let self, valid, bindingStore != nil else { return }
@@ -316,11 +516,7 @@ private final class PhoneSession {
             next += PhoneAuthorization.period
             guard ContinuousClock.now < deadline else { return reject("手机验证超时") }
             schedule()
-            if let macInfo, allowsNewWork {
-                guard permission == .presence, verified > 0, bindingStore != nil else { throw PhoneError.order }
-                self.macInfo = nil
-                send(macInfo + request)
-            } else { send(request) }
+            send(try envelope(request))
         } catch { reject(error.localizedDescription) }
     }
 
@@ -348,7 +544,12 @@ private final class PhoneSession {
         guard PhonePower.shared.accepts(epoch) else { throw PhoneError.order }
         switch stage {
         case .approval:
-            guard allowsNewWork, data == Data([1]) else { throw PhoneError.order }
+            guard allowsNewWork else { throw PhoneError.order }
+            if permission.isBackup {
+                guard let complete = try proof?.receiveBackup(data) else { throw PhoneError.order }
+                guard complete else { return }
+                guard ContinuousClock.now < deadline else { throw PhoneError.order }
+            } else if data != Data([1]) { throw PhoneError.order }
             next = .now
             challenge()
         case .response:
@@ -357,59 +558,99 @@ private final class PhoneSession {
             guard let proof, ContinuousClock.now < deadline else { throw PhoneError.order }
             let continuing = proof.continuationDeadline != nil
             if continuing {
-                guard verified > 0, valid, afterProof.isEmpty else { throw PhoneError.order }
+                guard case .confirmed = readiness, verified > 0, valid, afterProof.isEmpty else { throw PhoneError.order }
             }
-            try PhoneContinuationGroup.shared.update(peer, header: proof.header, continuing: continuing)
-            guard ContinuousClock.now < deadline,
-                  allowsNewWork || (permission.permitsContinuation && valid && afterProof.isEmpty) else {
-                throw PhoneError.order
-            }
-            verified += 1
-            let scheduled = next - PhoneAuthorization.period
-            lastVerifiedStart = scheduled
-            stage = .idle
-            deadline = proof.responseDeadline(for: next)
-            guard ContinuousClock.now < deadline else { throw PhoneError.order }
-            if permission == .presence {
-                guard PhonePower.shared.bindPresence(epoch, until: deadline) else { throw PhoneError.order }
-                if !continuing {
-                    PhoneContinuationGroup.shared.recordNormalPresence(header: proof.header, scheduled: scheduled)
+            if permission.isLocalDisk, let link = diskLink {
+                let round = verified
+                let limit = proof.responseDeadline(for: next)
+                deadline = min(deadline, limit, ContinuousClock.now + .milliseconds(300))
+                stage = .checking
+                schedule()
+                if continuing {
+                    try PhoneContinuationGroup.shared.update(peer, header: proof.header, continuing: true)
                 }
-            }
-            schedule()
-            if continuing {
-                diskLink?.renew(until: deadline)
-                guard valid else { throw PhoneError.order }
+                try link.verifyRenewal(until: deadline, proof: proof) { [weak self, weak link] accepted in
+                    guard let self, let link else { return }
+                    self.queue.async { [weak self] in
+                        guard let self, stage != .closed else { return }
+                        guard stage == .checking, verified == round, diskLink === link, accepted,
+                              ContinuousClock.now < deadline, PhonePower.shared.accepts(epoch) else {
+                            return reject("独立验签超时或授权已失效。")
+                        }
+                        do {
+                            try link.confirmRenewal(until: limit)
+                            try finishVerification(proof)
+                        } catch { reject(error.localizedDescription) }
+                    }
+                }
                 return
             }
-            if permission.needsData, diskLink == nil {
-                guard allowsNewWork else { throw PhoneError.order }
-                let link = PhoneBlockLink(pin: pin, volume: workspace, identity: identity, permission: permission, epoch: epoch, deadline: deadline) { [weak self] in
-                    self?.queue.async { [weak self] in self?.reject("手机磁盘通道已失效") }
-                }
-                diskLink = link
-                link.start(header: proof.header) { [weak self] in
-                    self?.queue.async { [weak self] in self?.completeApproval() }
-                }
-                queue.asyncAfter(deadline: .now() + 5) { [weak self] in
-                    if let self, approved != nil { reject("手机磁盘通道连接超时") }
-                }
-            } else {
-                diskLink?.renew(until: deadline)
-                completeApproval()
-                if canActivate {
-                    let waiting = afterProof
-                    afterProof.removeAll()
-                    for action in waiting { action() }
-                }
-            }
+            try finishVerification(proof)
         default: throw PhoneError.order
         }
     }
 
+    private func finishVerification(_ proof: PhoneProof) throws {
+        let continuing = proof.continuationDeadline != nil
+        if continuing && !afterProof.isEmpty { throw PhoneError.order }
+        try PhoneContinuationGroup.shared.update(peer, header: proof.header, continuing: continuing)
+        guard ContinuousClock.now < deadline,
+              allowsNewWork || (permission.permitsContinuation && valid && afterProof.isEmpty) else {
+            throw PhoneError.order
+        }
+        verified += 1
+        if case .awaitingProof = readiness { readiness = .confirmed }
+        let scheduled = next - PhoneAuthorization.period
+        lastVerifiedStart = scheduled
+        stage = .idle
+        deadline = proof.responseDeadline(for: next)
+        guard ContinuousClock.now < deadline else { throw PhoneError.order }
+        if permission == .presence {
+            guard PhonePower.shared.bindPresence(epoch, until: deadline) else { throw PhoneError.order }
+            if !continuing {
+                PhoneContinuationGroup.shared.recordNormalPresence(header: proof.header, scheduled: scheduled)
+            }
+        }
+        if permission.permitsContinuation {
+            displayStatus = PhoneVerificationStatus(validUntil: deadline, deadline: proof.continuationDeadline,
+                                                    revision: proof.latestRevision, previous: displayStatus)
+        }
+        schedule()
+        if continuing {
+            if !permission.isLocalDisk { diskLink?.renew(until: deadline) }
+            guard valid else { throw PhoneError.order }
+            return
+        }
+        if permission.needsData, diskLink == nil {
+            guard allowsNewWork else { throw PhoneError.order }
+            let link = try PhoneBlockLink(pin: pin, volume: workspace, identity: identity, permission: permission, epoch: epoch, deadline: deadline) { [weak self] in
+                self?.queue.async { [weak self] in self?.reject("手机磁盘通道已失效") }
+            }
+            diskLink = link
+            link.start(header: proof.header, signedRound: proof.signedRound, scheduled: scheduled, service: crypto) { [weak self] in
+                self?.queue.async { [weak self] in self?.completeApproval() }
+            }
+            let remaining = max(0, (link.connectionDeadline - .now) / .seconds(1))
+            queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                if let self, approved != nil { reject("手机磁盘通道连接超时") }
+            }
+        } else {
+            if !permission.isLocalDisk { diskLink?.renew(until: deadline) }
+            completeApproval()
+            if canActivate {
+                let waiting = afterProof
+                afterProof.removeAll()
+                for action in waiting { action() }
+            }
+        }
+    }
+
     private var canApprove: Bool {
-        PhonePower.shared.accepts(epoch) && allowsNewWork && stage == .idle &&
-            ContinuousClock.now < min(next, deadline) && (!permission.needsData || diskLink?.live == true)
+        guard PhonePower.shared.accepts(epoch), allowsNewWork, stage == .idle,
+              ContinuousClock.now < min(next, deadline) else { return false }
+        guard permission.needsData else { return true }
+        guard let diskLink else { return false }
+        return diskLink.live && ContinuousClock.now < diskLink.connectionDeadline
     }
 
     private func completeApproval() {
@@ -418,11 +659,14 @@ private final class PhoneSession {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let action = queue.sync { () -> (@MainActor () -> Void)? in
-                guard self.canApprove else {
+                guard self.canApprove, self.requester?.connected() != false else {
                     self.reject(PhoneError.order.rawValue)
                     return nil
                 }
-                defer { self.approved = nil }
+                defer {
+                    self.approved = nil
+                    self.requester = nil
+                }
                 return self.approved
             }
             action?()
@@ -431,6 +675,9 @@ private final class PhoneSession {
 
     func reject(_ reason: String) {
         guard stage != .closed else { return }
+        // Fail the epoch on the authorization queue, even if the UI is busy
+        // displaying a file picker or an accessory prompt.
+        if permission.locksOnDenial { PhonePower.shared.revoke(ifCurrent: epoch) }
         let now = ContinuousClock.now
         let notify = onLoss
         close()
@@ -449,8 +696,12 @@ private final class PhoneSession {
         afterProof.removeAll()
         diskLink?.close()
         diskLink = nil
+        crypto?.invalidate()
+        crypto = nil
         proof = nil
+        requester = nil
         macInfo = nil
+        readiness = .pending
         approved = nil
         onLoss = nil
         timer.cancel()

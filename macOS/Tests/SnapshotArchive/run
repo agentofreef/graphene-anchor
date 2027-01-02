@@ -1,0 +1,17 @@
+#!/bin/bash -p
+set -euo pipefail
+umask 077
+ulimit -c 0
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[[ $# == 0 ]]
+cd "$(dirname "$0")"
+stage=$(mktemp -d /private/tmp/AnchorArchive.XXXXXXXX)
+trap 'find "$stage" -depth -delete' EXIT
+trap 'exit 1' HUP INT TERM
+export HOME="$stage" TMPDIR="$stage/"
+xcrun_flags=(-swift-version 5 -target "$(uname -m)-apple-macosx14.0" -parse-as-library -O
+             -module-cache-path "$stage/modules" ../../PhoneSnapshotArchive.swift Tests.swift)
+xcrun swiftc "${xcrun_flags[@]}" -o "$stage/tests"
+"$stage/tests"
+xcrun swiftc "${xcrun_flags[@]}" -D DISCARD_RACE -o "$stage/race"
+"$stage/race"

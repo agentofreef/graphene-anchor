@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import Virtualization
 
 protocol BlockDelivery: AnyObject {
@@ -13,13 +14,20 @@ protocol BlockStorage: AnyObject {
     func flush() throws
 }
 
+protocol GroupedBlockStorage: BlockStorage {
+    var supportsRequestGrouping: Bool { get }
+    // The body streams one locked buffer at a time. Return only after durable commit.
+    func writeGroup(_ body: (_ append: (UInt64, Data) throws -> Void) throws -> Void) throws
+}
+
 final class BlockBridge {
     enum Connection { case any, ready, disconnected }
 
     let attachment: VZNetworkBlockDeviceStorageDeviceAttachment
     private let listener: BlockListener
 
-    init(storage: BlockStorage, platform: VolatilePlatform, failure: @escaping (String) -> Void) throws {
+    init(storage: BlockStorage, platform: VolatilePlatform, sessionRuntime: Bool = false,
+         failure: @escaping (String) -> Void) throws {
         let path = try platform.socketPath()
         var random = try PhoneMemory.buffer(count: 32)
         defer { random.wipeBlock() }
@@ -29,7 +37,7 @@ final class BlockBridge {
             throw URLError(.badURL)
         }
         do {
-            attachment = try VZNetworkBlockDeviceStorageDeviceAttachment(url: url, timeout: 4,
+            attachment = try VZNetworkBlockDeviceStorageDeviceAttachment(url: url, timeout: sessionRuntime ? 1 : 4,
                 isForcedReadOnly: false, synchronizationMode: .full)
         } catch {
             throw LabError("无法创建本地系统盘连接。")
@@ -206,14 +214,49 @@ private final class BlockListener {
     }
 }
 
-private final class BlockSession {
+// Only monotonic durations may reach diagnostics. No request headers,
+// addresses, byte counts, identifiers, errors or payloads are retained.
+struct BlockRequestTiming {
+    private static let log = Logger(subsystem: "local.grapheneanchor.GrapheneAnchorLab", category: "disk-latency")
+    let start: ContinuousClock.Instant
+    var serviceStart: ContinuousClock.Instant?
+    var replyStart: ContinuousClock.Instant?
+
+    func slowSample(at end: ContinuousClock.Instant) -> (receiveMS: Int, serviceMS: Int, replyMS: Int)? {
+        guard end - start >= .milliseconds(100) else { return nil }
+        let service = serviceStart ?? end
+        let reply = replyStart ?? end
+        return (Int((service - start) / .milliseconds(1)), Int((reply - service) / .milliseconds(1)),
+                Int((end - reply) / .milliseconds(1)))
+    }
+
+    func report() {
+        guard let sample = slowSample(at: .now) else { return }
+        Self.log.info("NBD receiveMs=\(sample.receiveMS, privacy: .public) serviceMs=\(sample.serviceMS, privacy: .public) replyMs=\(sample.replyMS, privacy: .public)")
+    }
+
+    static func reportCommit(since start: ContinuousClock.Instant) {
+        let elapsed = ContinuousClock.now - start
+        guard elapsed >= .milliseconds(100) else { return }
+        Self.log.info("XPC commitMs=\(Int(elapsed / .milliseconds(1)), privacy: .public)")
+    }
+}
+
+final class BlockSession {
     enum Fault: Error { case connection, storage, withheld }
     private enum Option: UInt32 { case exportName = 1, abort = 2, info = 6, go = 7 }
     private enum Reply: UInt32 { case ack = 1, info = 3, unsupported = 0x80000001, invalid = 0x80000003, unknown = 0x80000006 }
     private enum Command: UInt16 { case read = 0, write = 1, disconnect = 2, flush = 3 }
+    private typealias Request = (handle: UInt64, range: Range<UInt64>)
     private enum Status: UInt32 { case success = 0, ioError = 5, invalid = 22, noSpace = 28 }
     private static let capacity: UInt64 = 64 * 1024 * 1024 * 1024
     private static let maxRequest = 32 * 1024 * 1024
+    // Fill one 128 KiB group with the 4 KiB requests preferred by the NBD client.
+    private static let maxGroupedRequests = 32
+    static let maxGroupedWrites = maxGroupedRequests
+    static let maxGroupedBytes = 128 * 1024
+    private static let headerSize = 28
+    private static let requestMagic: UInt32 = 0x25609513
     private static let optionMagic: UInt64 = 0x49484156454f5054
     private static let transmissionFlags: UInt16 = 1 | 4 | 8
     let client: Int32
@@ -233,7 +276,7 @@ private final class BlockSession {
         else { throw Fault.connection }
     }
 
-    private func receive(_ count: Int, deadline: DispatchTime, sensitive: Bool = false) throws -> Data {
+    private func receive(_ count: Int, deadline: DispatchTime, sensitive: Bool = false, queued: Bool = false) throws -> Data {
         var data = try sensitive ? PhoneMemory.buffer(count: count) : Data(count: count)
         var limit = deadline
         do {
@@ -241,7 +284,7 @@ private final class BlockSession {
                 var position = 0
                 while position < count {
                     guard DispatchTime.now() < limit else { throw Fault.connection }
-                    let amount = recv(client, bytes.baseAddress!.advanced(by: position), count - position, 0)
+                    let amount = recv(client, bytes.baseAddress!.advanced(by: position), count - position, queued ? MSG_DONTWAIT : 0)
                     if amount < 0 && (errno == EINTR || (errno == EAGAIN && limit == .distantFuture)) { continue }
                     guard amount > 0 else { throw Fault.connection }
                     if limit == .distantFuture { limit = .now() + .seconds(5) }
@@ -256,9 +299,10 @@ private final class BlockSession {
         }
     }
 
-    private func send(_ data: Data, flags: Int32 = 0, delivery: BlockDelivery? = nil) throws {
-        let deadline = DispatchTime.now() + .seconds(5)
-        try data.withUnsafeBytes { bytes in
+    private func send(_ data: Data, range: Range<Int>? = nil, flags: Int32 = 0,
+                      delivery: BlockDelivery? = nil, deadline: DispatchTime = .now() + .seconds(5)) throws {
+        try data.withUnsafeBytes { raw in
+            let bytes = UnsafeRawBufferPointer(rebasing: raw[range ?? raw.indices])
             var position = 0
             while position < bytes.count {
                 guard DispatchTime.now() < deadline else { throw Fault.connection }
@@ -352,12 +396,13 @@ private final class BlockSession {
         return false
     }
 
-    private func respond(_ handle: UInt64, _ status: Status = .success, delivery: BlockDelivery? = nil) throws {
+    private func respond(_ handle: UInt64, _ status: Status = .success, delivery: BlockDelivery? = nil,
+                         deadline: DispatchTime = .now() + .seconds(5)) throws {
         var packet = Data()
         packet.put(UInt32(0x67446698))
         packet.put(status.rawValue)
         packet.put(handle)
-        try send(packet, flags: status == .ioError ? MSG_DONTWAIT : 0, delivery: delivery)
+        try send(packet, flags: status == .ioError ? MSG_DONTWAIT : 0, delivery: delivery, deadline: deadline)
     }
 
     func whenIdle(_ operation: () throws -> Void) rethrows -> Bool {
@@ -374,8 +419,11 @@ private final class BlockSession {
         while poll(&descriptor, 1, -1) < 0 {
             if errno != EINTR { throw Fault.connection }
         }
+        // Exclude idle polling. Report only after releasing the request lock.
+        var timing = BlockRequestTiming(start: .now)
+        defer { timing.report() }
         return try requestLock.withLock {
-            do { return try processRequest(storage: storage, onFailure: onFailure) }
+            do { return try processRequest(storage: storage, timing: &timing, onFailure: onFailure) }
             catch Fault.storage {
                 onFailure()
                 throw Fault.storage
@@ -383,9 +431,63 @@ private final class BlockSession {
         }
     }
 
-    private func processRequest(storage: BlockStorage?, onFailure: () -> Void) throws -> Bool {
-        let header = try receive(28, deadline: .distantFuture)
-        guard header.number(at: 0) == UInt32(0x25609513) else { throw Fault.connection }
+    // Only the requestLock owner reads this stream. A queued read is complete
+    // at the end of its header. A write must also have its entire payload.
+    private func queuedRequest(_ command: Command, after group: [Request], remaining: Int) throws -> Request? {
+        guard group.count < Self.maxGroupedRequests, remaining > 0 else { return nil }
+        var available: Int32 = 0
+        var size = socklen_t(MemoryLayout.size(ofValue: available))
+        guard getsockopt(client, SOL_SOCKET, SO_NREAD, &available, &size) == 0,
+              available >= Self.headerSize else { return nil }
+        var header = Data(count: Self.headerSize)
+        let peeked = header.withUnsafeMutableBytes {
+            recv(client, $0.baseAddress, $0.count, MSG_PEEK | MSG_DONTWAIT)
+        }
+        guard peeked == Self.headerSize, header.number(at: 0) == Self.requestMagic,
+              header.number(at: 4) == UInt16(0), header.number(at: 6) == command.rawValue else { return nil }
+        let handle: UInt64 = header.number(at: 8)
+        let offset: UInt64 = header.number(at: 16)
+        let length = Int(header.number(at: 24) as UInt32)
+        guard length > 0, length <= remaining, offset <= Self.capacity - UInt64(length),
+              !group.contains(where: { $0.handle == handle }) else { return nil }
+        let range = offset..<(offset + UInt64(length))
+        switch command {
+        case .read:
+            guard offset == group.last?.range.upperBound else { return nil }
+        case .write:
+            guard Self.headerSize + length <= Int(available),
+                  !group.contains(where: { $0.range.overlaps(range) }) else { return nil }
+        default:
+            return nil
+        }
+        // A failed consume may leave the stream in the middle of a header.
+        guard (try? receive(Self.headerSize, deadline: .now() + .seconds(5), queued: true)) == header else {
+            throw Fault.storage
+        }
+        return (handle, range)
+    }
+
+    private func writeGroup(storage: GroupedBlockStorage, payload: inout Data, group: inout [Request]) throws {
+        var remaining = Self.maxGroupedBytes
+        try storage.writeGroup { append in
+            while let current = group.last {
+                try append(current.range.lowerBound, payload)
+                remaining -= payload.count
+                payload.wipeBlock()
+                payload = Data()
+                guard let next = try queuedRequest(.write, after: group, remaining: remaining) else { break }
+                do {
+                    payload = try receive(next.range.count, deadline: .now() + .seconds(5), sensitive: true, queued: true)
+                } catch { throw Fault.storage }
+                group.append(next)
+            }
+        }
+    }
+
+    private func processRequest(storage: BlockStorage?, timing: inout BlockRequestTiming,
+                                onFailure: () -> Void) throws -> Bool {
+        let header = try receive(Self.headerSize, deadline: .distantFuture)
+        guard header.number(at: 0) == Self.requestMagic else { throw Fault.connection }
         let flags: UInt16 = header.number(at: 4)
         let command = Command(rawValue: header.number(at: 6))
         let handle: UInt64 = header.number(at: 8)
@@ -415,36 +517,64 @@ private final class BlockSession {
             try respond(handle, command == .write ? .noSpace : .invalid)
             return true
         }
+        var group: [Request] = [(handle, offset..<(offset + UInt64(length)))]
+        let grouped = flags == 0 && length < Self.maxGroupedBytes ? storage as? GroupedBlockStorage : nil
+        var readLength = length
+        if command == .read, grouped?.supportsRequestGrouping == true {
+            while let next = try queuedRequest(.read, after: group, remaining: Self.maxGroupedBytes - readLength) {
+                group.append(next)
+                readLength += next.range.count
+            }
+        }
+        timing.serviceStart = .now
         let delivery: BlockDelivery
         do {
             delivery = try storage.delivery()
             switch command {
             case .read:
-                payload = try storage.read(offset: offset, length: length)
-                guard payload.count == length else { throw Fault.storage }
+                payload = try storage.read(offset: offset, length: readLength)
+                guard payload.count == readLength else { throw Fault.storage }
             case .write:
-                try storage.write(offset: offset, data: payload)
-                if flags & 1 != 0 { try storage.flush() }
+                if let grouped, grouped.supportsRequestGrouping {
+                    try writeGroup(storage: grouped, payload: &payload, group: &group)
+                } else {
+                    try storage.write(offset: offset, data: payload)
+                    if flags & 1 != 0 { try storage.flush() }
+                }
             case .flush:
                 try storage.flush()
             case .disconnect:
                 return false
             }
+        } catch Fault.storage where command == .write {
+            throw Fault.storage
         } catch {
+            timing.replyStart = .now
             onFailure()
-            try respond(handle, .ioError)
+            for request in group { try respond(request.handle, .ioError) }
             return true
         }
-        var headerSent = false
-        do {
-            try respond(handle, delivery: delivery)
-            headerSent = true
-            if command == .read { try send(payload, delivery: delivery) }
-        } catch Fault.withheld where !headerSent {
-            onFailure()
-            try respond(handle, .ioError)
-        } catch {
-            throw Fault.storage
+        timing.replyStart = .now
+        // A slow consumer gets a single reply budget for the entire locked buffer.
+        let deadline = DispatchTime.now() + .seconds(5)
+        var position = 0
+        for (index, request) in group.enumerated() {
+            var headerSent = false
+            do {
+                try respond(request.handle, delivery: delivery, deadline: deadline)
+                headerSent = true
+                if command == .read {
+                    let end = position + request.range.count
+                    try send(payload, range: position..<end, delivery: delivery, deadline: deadline)
+                    position = end
+                }
+            } catch Fault.withheld where !headerSent {
+                onFailure()
+                for pending in group[index...] { try respond(pending.handle, .ioError) }
+                return true
+            } catch {
+                throw Fault.storage
+            }
         }
         return true
     }

@@ -1,8 +1,6 @@
 package local.grapheneanchor.phone
 
 import android.os.SystemClock.elapsedRealtime
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -12,61 +10,38 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-internal fun privateAddress(text: String): InetAddress {
-    val parts = text.split('.')
-    require(parts.size == 4)
-    val octets = ByteArray(4) { index ->
-        val number = parts[index].toInt()
-        require(number in 0..255 && number.toString() == parts[index])
-        number.toByte()
-    }
-    return InetAddress.getByAddress(octets).also { require(it.isSiteLocalAddress) }
-}
-
 internal class PairingWindow private constructor(
     val mode: Mode,
     val deadline: Long,
     private val scope: ByteArray,
     private val mac: ByteArray? = null,
-    val address: InetAddress? = null,
-    val port: Int = 0,
     val name: String? = null,
     private var key: ByteArray? = null,
     private var aad: ByteArray? = null
 ) {
-    enum class Mode { MANUAL, QR, CODE }
+    enum class Mode { MANUAL, QR }
 
     companion object {
+        const val BLUETOOTH_PEER = "蓝牙"
         private const val LIFETIME = 60_000L
         private val random = SecureRandom()
 
         fun manual() = PairingWindow(Mode.MANUAL, elapsedRealtime() + LIFETIME,
             "GrapheneAnchor/enroll".toByteArray().sha256())
 
+        private fun validPeer(peer: String) = peer == BLUETOOTH_PEER || peer == "127.0.0.1"
+
         fun canFinishForPresence(saved: Boolean, registeredKey: ByteArray, peer: String,
                                  permission: Permission, clientKey: ByteArray, source: String) =
-            saved && permission == Permission.PRESENCE && peer == source &&
+            saved && permission == Permission.PRESENCE && validPeer(peer) && peer == source &&
                 MessageDigest.isEqual(registeredKey, clientKey)
 
-        fun code(): PairingWindow {
-            val deadline = elapsedRealtime() + LIFETIME
-            val ticket = ByteArray(32).also(random::nextBytes)
-            ByteBuffer.wrap(ticket).putLong(System.currentTimeMillis() + LIFETIME)
-            return PairingWindow(Mode.CODE, deadline, ticket)
-        }
-
-        fun digits(binding: ByteArray): String {
-            require(binding.size == 32)
-            val value = ByteBuffer.wrap(binding).int.toLong() and 0xffff_ffffL
-            return (value % 100_000_000).toString().padStart(8, '0')
-        }
-
-        fun instance(pin: ByteArray): String {
-            require(pin.size == 97)
-            val nonce = ByteArray(12).also(random::nextBytes)
-            val encoder = Base64.getUrlEncoder().withoutPadding()
-            val commitment = (nonce + pin.copyOf(32)).sha256()
-            return "GA-" + encoder.encodeToString(nonce) + encoder.encodeToString(commitment)
+        fun bleMetadata(psm: Int, nonce: ByteArray, pin: ByteArray, window: PairingWindow? = null): ByteArray? {
+            if (psm !in 0x80..0xff || nonce.size != 16 || pin.size != 97) return null
+            val salt = nonce.copyOf()
+            val header = ByteBuffer.allocate(54).put("GBL1".toByteArray()).putShort(psm.toShort())
+                .put(salt).put((salt + pin).sha256()).array()
+            return if (window == null) header else window.withReceipt(header, salt)
         }
 
         private fun decode(value: String, sizes: IntRange = 32..32): ByteArray {
@@ -77,19 +52,17 @@ internal class PairingWindow private constructor(
         }
 
         fun fromMac(text: String): PairingWindow {
-            require(text.length <= 256 && text.startsWith("GAQR2:M:") && text.all { it.code in 33..126 })
+            require(text.length <= 256 && text.all { it.code in 33..126 })
             val fields = text.split(':')
-            require(fields.size == 8)
-            val address = privateAddress(fields[2])
-            val port = fields[3].toInt()
-            require(port in 1024..65535 && port.toString() == fields[3])
+            require(fields.size == 8 && fields[0] == "GAQR2")
+            require(fields[1] == "B" && fields[2] == "0" && fields[3] == "0")
             val mac = decode(fields[4])
             val ticket = decode(fields[5])
             val expiry = ByteBuffer.wrap(ticket).long
             val start = elapsedRealtime()
             val now = System.currentTimeMillis()
             require(expiry > now && expiry <= now + LIFETIME + 5_000)
-            require(ticket.drop(8).any { it != 0.toByte() })
+            require((8 until ticket.size).any { ticket[it] != 0.toByte() })
             val name = decode(fields[7], 1..64).decodeToString(throwOnInvalidSequence = true)
             require(name.isNotBlank() && name.codePoints().noneMatch { point ->
                 when (Character.getType(point)) {
@@ -101,48 +74,61 @@ internal class PairingWindow private constructor(
             val key = decode(fields[6])
             require(!key.contentEquals(mac) && !key.contentEquals(ticket))
             return PairingWindow(Mode.QR, start + minOf(expiry - now, LIFETIME), ticket, mac,
-                address, port, name, key, text.toByteArray(Charsets.US_ASCII))
+                name, key, text.toByteArray(Charsets.UTF_8))
         }
     }
 
     val target: String? = mac?.let { HexFormat.of().withUpperCase().formatHex(it, 0, 8) }
-    @Volatile var peer: String? = address?.hostAddress
-        private set
-    @Volatile var loginCode: String? = null
-        private set
     @Volatile private var closed = false
+    private var bleReceipt: ByteArray? = null
 
-    fun live() = !closed && elapsedRealtime() < deadline
+    fun live(): Boolean {
+        if (closed) return false
+        if (elapsedRealtime() < deadline) return true
+        // The expiry task may still be queued after sleep.
+        clear()
+        return false
+    }
 
-    @Synchronized fun seal(phone: InetAddress, pin: ByteArray): ByteArray {
-        check(live() && mode == Mode.QR)
+    fun supportsTransport(overBluetooth: Boolean) = mode == Mode.MANUAL || overBluetooth
+
+    @Synchronized private fun withReceipt(header: ByteArray, salt: ByteArray): ByteArray? {
+        if (!live()) return null
+        if (mode == Mode.MANUAL) return header
+        val receipt = bleReceipt ?: return null
+        // Bind each lookup to its nonce without copying the raw ticket into the GATT value.
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(salt)
+        return header + digest.digest(scope) + receipt
+    }
+
+    @Synchronized fun prepareBle(pin: ByteArray) {
+        check(live() && mode == Mode.QR && bleReceipt == null)
         try {
-            require(phone is Inet4Address && phone.isSiteLocalAddress && phone != address && pin.size == 97)
+            require(pin.size == 97)
             val nonce = ByteArray(12).also(random::nextBytes)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(checkNotNull(key), "AES"), GCMParameterSpec(128, nonce))
             cipher.updateAAD(checkNotNull(aad))
-            return (nonce + cipher.doFinal(phone.address + pin)).also { check(it.size == 129) }
+            bleReceipt = (nonce + cipher.doFinal(ByteArray(4) + pin)).also { check(it.size == 129) }
         } finally {
             eraseKey()
         }
     }
 
-    @Synchronized fun issue(source: String, binding: ByteArray, pin: ByteArray): ByteArray {
-        check(live() && mode == Mode.CODE && peer == null && pin.size == 97)
-        privateAddress(source)
-        loginCode = digits(binding)
-        peer = source
-        return scope + pin
-    }
+    fun permits(permission: Permission, known: Boolean, overBluetooth: Boolean): Boolean =
+        live() && supportsTransport(overBluetooth) && when (mode) {
+            Mode.MANUAL -> permission == Permission.PAIR && (!overBluetooth || known)
+            Mode.QR -> permission == Permission.PAIR
+        }
 
-    fun permits(permission: Permission, known: Boolean): Boolean = live() && when (mode) {
-        Mode.MANUAL -> permission == Permission.PAIR || (known && permission == Permission.PRESENCE)
-        Mode.QR, Mode.CODE -> permission == Permission.PAIR
+    fun acceptsSource(source: String) = when (mode) {
+        Mode.MANUAL -> validPeer(source)
+        Mode.QR -> source == BLUETOOTH_PEER
     }
 
     fun accepts(clientKey: ByteArray, ticket: ByteArray, source: String) =
-        live() && (mode == Mode.MANUAL || peer == source) &&
+        live() && acceptsSource(source) &&
             (mac == null || MessageDigest.isEqual(mac, clientKey.sha256())) && MessageDigest.isEqual(scope, ticket)
 
     private fun eraseKey() {
@@ -152,15 +138,11 @@ internal class PairingWindow private constructor(
         aad = null
     }
 
-    fun hideCode() {
-        loginCode = null
-    }
-
     @Synchronized fun clear() {
         closed = true
-        hideCode()
-        peer = null
         scope.fill(0)
+        bleReceipt?.fill(0)
+        bleReceipt = null
         eraseKey()
     }
 }

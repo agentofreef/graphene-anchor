@@ -93,7 +93,29 @@ final class PhoneContinuationGroup: @unchecked Sendable {
         try lock.withLock {
             guard members[header] == nil, !continuing(in: peer.epoch),
                   PhonePower.shared.accepts(peer.epoch) else { throw PhoneError.order }
+            if permission.isBackup {
+                guard canStartBackup(peer) else { throw PhoneError.order }
+            } else if members.values.contains(where: { $0.peer.epoch == peer.epoch && $0.permission.isBackup }) {
+                throw PhoneError.order
+            }
             members[header] = Member(peer: peer, permission: permission)
+        }
+    }
+
+    // A cold backup shares its epoch only with the established presence.
+    // Keeping the backup pending also blocks delegation in update().
+    private func canStartBackup(_ peer: Binding) -> Bool {
+        let current = members.values.filter { $0.peer.epoch == peer.epoch }
+        return current.count == 1 && current.first?.peer == peer &&
+            current.first?.permission == .presence && current.first?.stage == .established
+    }
+
+    func allowsBackup(_ peer: Binding, header: Data?, permission: PhonePermission) -> Bool {
+        lock.withLock {
+            guard let header else { return canStartBackup(peer) }
+            guard let member = members[header], member.peer == peer, member.permission == permission,
+                  !continuing(in: peer.epoch) else { return false }
+            return hasPresence(peer)
         }
     }
 

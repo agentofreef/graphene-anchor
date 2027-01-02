@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Network
 import Security
 
 enum PhoneError: String, LocalizedError {
@@ -15,15 +14,30 @@ enum PhoneError: String, LocalizedError {
     var errorDescription: String? { rawValue }
 }
 
+// BLE endpoints belong to a live connection only. Never use the simulator's
+// fixed loopback ports for a stored Bluetooth identity.
+struct BluetoothPorts: Equatable {
+    let control: UInt16
+    let data: UInt16
+
+    init(control: UInt16, data: UInt16) throws {
+        guard control != data, [control, data].allSatisfy({ $0 >= 1024 && $0 != 39443 && $0 != 39444 }) else {
+            throw PhoneError.binding
+        }
+        self.control = control
+        self.data = data
+    }
+}
+
 struct PhonePin {
     static let size = 97
     let certificateHash: Data
     let signingKey: P256.Signing.PublicKey
-    private var ipv4 = IPv4Address.loopback
+    private(set) var isBluetooth = false
+    private(set) var bluetoothPorts: BluetoothPorts?
 
-    var host: NWEndpoint.Host { .ipv4(ipv4) }
-    var isSimulator: Bool { ipv4 == .loopback }
-    var address: String { ipv4.rawValue.map(String.init).joined(separator: ".") }
+    var isSimulator: Bool { !isBluetooth }
+    private static let simulatorAddress = "127.0.0.1"
     var material: Data { certificateHash + signingKey.x963Representation }
     var fingerprint: Data { Data(SHA256.hash(data: material)) }
 
@@ -31,6 +45,7 @@ struct PhonePin {
         Data(SHA256.hash(data: bytes)) == certificateHash
     }
 
+    // Only the simulator uses bare material as its stored pin.
     init(_ bytes: Data) throws {
         guard bytes.count == Self.size, bytes.suffix(65).first == 4,
               let key = try? P256.Signing.PublicKey(x963Representation: bytes.suffix(65)),
@@ -41,27 +56,34 @@ struct PhonePin {
         signingKey = key
     }
 
-    init(_ bytes: Data, address: String) throws {
+    init(bluetooth bytes: Data, ports: BluetoothPorts? = nil) throws {
         try self.init(bytes)
-        guard let parsed = Self.privateIPv4(address) else {
-            throw LabError("请输入 Android 显示的私网 IPv4 地址（10.x、172.16–31.x 或 192.168.x），不含端口。")
-        }
-        ipv4 = parsed
+        isBluetooth = true
+        bluetoothPorts = ports
     }
 
-    static func privateIPv4(_ address: String) -> IPv4Address? {
-        guard address.utf8.count <= 15, let parsed = IPv4Address(address) else { return nil }
-        let octets = Array(parsed.rawValue)
-        guard octets.map(String.init).joined(separator: ".") == address, octets[0] == 10 ||
-                (octets[0] == 172 && (16...31).contains(octets[1])) ||
-                (octets[0] == 192 && octets[1] == 168) else { return nil }
-        return parsed
+    func ipcAddress() throws -> String {
+        if isSimulator { return Self.simulatorAddress }
+        guard let ports = bluetoothPorts else { throw PhoneError.binding }
+        return "ble:\(ports.control):\(ports.data)"
+    }
+
+    init(ipc bytes: Data, address: String) throws {
+        if address == Self.simulatorAddress {
+            try self.init(bytes)
+            return
+        }
+        guard address.utf8.count <= 15, address.hasPrefix("ble:") else { throw PhoneError.binding }
+        let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, let control = UInt16(parts[1]), let data = UInt16(parts[2]),
+              address == "ble:\(control):\(data)" else { throw PhoneError.binding }
+        try self.init(bluetooth: bytes, ports: BluetoothPorts(control: control, data: data))
     }
 }
 
 enum MacInfoFrame {
     private static let allowed: Set<String> = [
-        "ip", "mac", "model", "modelIdentifier", "chip", "memory", "bootVolume", "serial", "osVersion",
+        "model", "modelIdentifier", "chip", "memory", "bootVolume", "serial", "osVersion",
         "firmware", "bootUUID", "secureBoot", "sip", "ssv", "ctrr", "bootArgs", "kernelExtensions",
         "userMDM", "depMDM", "fileVault"
     ]
@@ -82,10 +104,30 @@ enum MacInfoFrame {
 
 enum PhonePermission: UInt8 {
     case diagnostic = 1, createVolume, openVolume, pair, protectFile, previewFile, exportFiles, presence
+    case createLocal = 9, openLocal = 10
+    case createSession = 11, openSession = 12
+    case importToGuest = 13, exportFromGuest = 14, attachUSB = 15, shareFolder = 16
+    case exportVolume = 17, restoreVolume = 18
 
-    var needsData: Bool { self != .diagnostic && self != .pair && self != .presence }
+    var isBackup: Bool { self == .exportVolume || self == .restoreVolume }
+    var needsData: Bool { isCreatingDisk || isOpeningDisk || isFile }
+    var isWorkspaceOperation: Bool {
+        self == .importToGuest || self == .exportFromGuest || self == .attachUSB || self == .shareFolder
+    }
+    var requiresManifest: Bool { isFile || isWorkspaceOperation || isBackup }
+    var locksOnDenial: Bool { isBackup || isWorkspaceOperation || self == .protectFile || self == .exportFiles }
     var isFile: Bool { self == .protectFile || self == .previewFile || self == .exportFiles }
-    var permitsContinuation: Bool { self == .presence || self == .createVolume || self == .openVolume }
+    var isSessionDisk: Bool { self == .createSession || self == .openSession }
+    var isLocalDisk: Bool { isSessionDisk || self == .createLocal || self == .openLocal }
+    var isOpeningDisk: Bool { self == .openVolume || self == .openLocal || self == .openSession }
+    var isCreatingDisk: Bool { self == .createVolume || self == .createLocal || self == .createSession }
+    var permitsContinuation: Bool { self == .presence || isOpeningDisk || isCreatingDisk }
+}
+
+enum PhoneTiming {
+    static let period = Duration.seconds(2)
+    static let responseLimit = Duration.seconds(1)
+    static let maximumContinuation = Duration.seconds(3 * 60 * 60)
 }
 
 struct PhoneProof {
@@ -102,23 +144,35 @@ struct PhoneProof {
     private var firstScheduled: ContinuousClock.Instant?
     private var buffered = Data()
     private var verifiedTemporaryKey: P256.Signing.PublicKey?
-    private var latestRevision: Int64 = 0
+    private(set) var latestRevision: Int64 = 0
     private var activeBody: Data?
     private(set) var continuationDeadline: ContinuousClock.Instant?
     private var invalid = false
+    private(set) var signedRound = Data()
+
+    #if !LAB_CRYPTO_SERVICE
+    private var backupLength: Int?
+    private var backupMetadata: Data?
 
     init(pin: PhonePin, workspace: Data, binding: Data, permission: PhonePermission,
-         identity: MacIdentity, manifest: Data) throws {
+         identity: MacIdentity, manifest: Data, sessionID: Data? = nil) throws {
         guard workspace.count == 32, binding.count == 32, identity.publicKey.count == 65,
-              manifest.count <= 16_384, permission.isFile == !manifest.isEmpty,
-              !permission.isFile || Data(SHA256.hash(data: manifest)) == workspace else { throw PhoneError.binding }
+              manifest.count <= 16_384, permission.requiresManifest == !manifest.isEmpty,
+              !permission.requiresManifest || Data(SHA256.hash(data: manifest)) == workspace else { throw PhoneError.binding }
+        if permission.isBackup {
+            backupLength = try PhoneBackupManifest.resultLength(for: manifest, permission: permission,
+                                                               identity: identity, pin: pin)
+        }
         key = pin.signingKey
         self.permission = permission
         var bytes = Data("GA03".utf8)
         bytes.append(permission.rawValue)
         bytes.append(contentsOf: SHA256.hash(data: key.x963Representation))
         bytes.append(workspace)
-        bytes.append(try Self.randomBytes())
+        let session = try sessionID ?? Self.randomBytes()
+        guard session.count == 32, session.contains(where: { $0 != 0 }),
+              sessionID == nil || permission.isLocalDisk else { throw PhoneError.binding }
+        bytes.append(session)
         bytes.append(binding)
         bytes.append(contentsOf: SHA256.hash(data: identity.publicKey))
         header = bytes
@@ -133,6 +187,71 @@ struct PhoneProof {
         code = SHA256.hash(data: header).prefix(4).map { String(format: "%02X", $0) }.joined()
     }
 
+    // GVC1 replaces ALLOW only. The ordinary proof still starts at sequence 1.
+    mutating func receiveBackup(_ fragment: Data) throws -> Bool {
+        do {
+            guard !invalid, sequence == 0, let length = backupLength, !fragment.isEmpty,
+                  fragment.count <= 3 + length + 1 + 72 - buffered.count else { throw PhoneError.order }
+            buffered.append(fragment)
+            let prefix = Data([1, UInt8(length >> 8), UInt8(truncatingIfNeeded: length)])
+            guard prefix.starts(with: buffered.prefix(3)) else { throw PhoneError.proof }
+            let index = 3 + length
+            guard let end = try signatureEnd(at: index) else { return false }
+            guard buffered.count == end else { throw PhoneError.proof }
+            var message = Data("GVC1".utf8)
+            message.append(contentsOf: SHA256.hash(data: header))
+            message.append(buffered[1..<index])
+            try verifySignature(at: index, end: end, using: key, message: message)
+            backupMetadata = Data(buffered[3..<index])
+            backupLength = nil
+            buffered.removeAll()
+            return true
+        } catch {
+            invalid = true
+            throw error
+        }
+    }
+
+    mutating func takeBackupMetadata() throws -> Data {
+        guard !invalid, sequence > 0, sequence > 1 || challenge == nil,
+              let backupMetadata else { throw PhoneError.order }
+        self.backupMetadata = nil
+        return backupMetadata
+    }
+    #endif
+
+    init(witnessing header: Data, pin: PhonePin, clientKey: Data) throws {
+        guard header.count == 165, header.starts(with: Data("GA03".utf8)),
+              let permission = PhonePermission(rawValue: header[4]), permission.isLocalDisk,
+              header[5..<37].elementsEqual(SHA256.hash(data: pin.signingKey.x963Representation)),
+              header[133..<165].elementsEqual(SHA256.hash(data: clientKey)),
+              (try? P256.Signing.PublicKey(x963Representation: clientKey)) != nil,
+              [37, 69, 101].allSatisfy({ start in header[start..<(start + 32)].contains { $0 != 0 } })
+        else { throw PhoneError.binding }
+        self.header = header
+        self.permission = permission
+        key = pin.signingKey
+        hello = Data()
+        code = ""
+    }
+
+    mutating func witness(_ signed: Data, first: ContinuousClock.Instant) throws -> ContinuousClock.Instant {
+        guard !invalid, signed.count > Self.signedLength, signed.count <= Self.maximumResponse,
+              permission.isLocalDisk, sequence < UInt64(Int32.max),
+              firstScheduled == nil || firstScheduled == first else { throw PhoneError.proof }
+        let scheduled = first + PhoneTiming.period * Int(sequence)
+        let now = ContinuousClock.now
+        guard scheduled <= now, now < responseDeadline(for: scheduled) else { throw PhoneError.order }
+        firstScheduled = first
+        sequence += 1
+        var prefix = header
+        withUnsafeBytes(of: sequence.bigEndian) { prefix.append(contentsOf: $0) }
+        guard signed.starts(with: prefix) else { throw PhoneError.proof }
+        challenge = (Data(signed.prefix(Self.signedLength - 1)), responseDeadline(for: scheduled))
+        try consume(signed)
+        return responseDeadline(for: scheduled + PhoneTiming.period)
+    }
+
     static func randomBytes() throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
@@ -142,11 +261,14 @@ struct PhoneProof {
     }
 
     func responseDeadline(for scheduled: ContinuousClock.Instant) -> ContinuousClock.Instant {
-        let limit = scheduled + PhoneAuthorization.responseLimit
+        let limit = scheduled + PhoneTiming.responseLimit
         return min(limit, continuationDeadline ?? limit)
     }
 
     mutating func issue(at scheduled: ContinuousClock.Instant) throws -> Data {
+        #if !LAB_CRYPTO_SERVICE
+        guard backupLength == nil else { throw PhoneError.order }
+        #endif
         let deadline = responseDeadline(for: scheduled)
         guard !invalid, challenge == nil, sequence < UInt64(Int64.max),
               scheduled <= ContinuousClock.now, ContinuousClock.now < deadline else {
@@ -195,6 +317,7 @@ struct PhoneProof {
                 continuationDeadline = nil
             }
             guard ContinuousClock.now < challenge.deadline else { throw PhoneError.proof }
+            if permission.isLocalDisk { signedRound = buffered }
             self.challenge = nil
             verifiedTemporaryKey = nil
             buffered.removeAll()
@@ -236,7 +359,7 @@ struct PhoneProof {
         let elapsed = ContinuousClock.now - start
         guard revision > 0, revision > latestRevision || (revision == latestRevision && body == activeBody),
               point.first == 4, offset > 0, .milliseconds(offset) > elapsed,
-              .milliseconds(offset) <= elapsed + .seconds(1200) else { throw PhoneError.proof }
+              .milliseconds(offset) <= elapsed + PhoneTiming.maximumContinuation else { throw PhoneError.proof }
         guard let liveIndex = try signatureEnd(at: bodyEnd) else { return false }
         if verifiedTemporaryKey == nil {
             try verifySignature(at: bodyEnd, end: liveIndex, using: key, message: body + header)

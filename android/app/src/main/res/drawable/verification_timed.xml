@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="84dp" android:height="84dp"
+    android:viewportWidth="84" android:viewportHeight="84">
+    <path android:fillColor="@color/timer_soft" android:pathData="M42,0A42,42 0,1 1,42 84A42,42 0,1 1,42 0Z"/>
+    <path android:fillColor="#DCEEFF" android:pathData="M42,9A33,33 0,1 1,42 75A33,33 0,1 1,42 9Z"/>
+    <path android:strokeColor="@color/timer_blue" android:strokeWidth="3.5" android:strokeLineCap="round"
+        android:pathData="M37,19H47M42,19V25M56,31L60,27M42,25A20,20 0,1 1,42 65A20,20 0,1 1,42 25Z" />
+    <path android:fillColor="#89C2FF" android:pathData="M42,30A15,15 0,0 1,55 52.5L42,45Z" />
+    <path android:strokeColor="@color/timer_blue" android:strokeWidth="3.5" android:strokeLineCap="round"
+        android:pathData="M42,45L51,36" />
+    <path android:fillColor="@color/timer_blue" android:pathData="M42,42A3,3 0,1 1,42 48A3,3 0,1 1,42 42Z" />
+</vector>

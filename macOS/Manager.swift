@@ -2,7 +2,7 @@ import SwiftUI
 
 private extension MachineRecord {
     var diskTitle: String {
-        if isPhoneDisk { return "手机加密盘" }
+        if isPhoneDisk { return settings.phoneFormat.title }
         return isEncrypted ? "旧版 APFS 加密盘" : "旧版未加密盘"
     }
 }
@@ -21,16 +21,56 @@ extension MachineStorage {
 struct Manager: View {
     @ObservedObject var desktop: Desktop
 
+    @FocusState private var listFocused: Bool
+
     var body: some View {
+        VStack(spacing: 0) {
+            if desktop.runtime != nil {
+                WorkspaceBar(desktop: desktop)
+                if let access = desktop.access {
+                    ActiveDevices(access: access)
+                    WorkspaceAccessStatus(access: access)
+                }
+                Divider()
+            }
+            if let warning = desktop.backupWarning {
+                HStack(spacing: 12) {
+                    Label(warning.message, systemImage: "exclamationmark.triangle")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true).privacySensitive()
+                    Spacer(minLength: 0)
+                    Button("已知晓") { desktop.acknowledgeBackupWarning(warning) }
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                Divider()
+            }
+            split
+        }
+        .task(id: desktop.records) { await desktop.observeLibrary() }
+        .sheet(item: $desktop.editor, onDismiss: focusList) { target in
+            MachineEditor(desktop: desktop, target: target)
+                .interactiveDismissDisabled(desktop.installation != nil)
+        }
+        .sheet(item: $desktop.removal, onDismiss: focusList) { record in
+            RemovalConfirmation(desktop: desktop, record: record)
+        }
+    }
+
+    private func focusList() {
+        if desktop.sidebarVisible { listFocused = true }
+    }
+
+    private var split: some View {
         HSplitView {
-            sidebar.frame(minWidth: 190, idealWidth: 228, maxWidth: 266)
+            if desktop.sidebarVisible {
+                sidebar.frame(minWidth: 194, idealWidth: 232, maxWidth: 300)
+            }
             VStack(spacing: 0) {
                 if let name = desktop.interruptedInstallationName {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             Label("创建已中断：\(name)", systemImage: "exclamationmark.triangle")
                                 .font(.headline).lineLimit(1).help(name)
-                            Text("仅保留设置和本机镜像选择，退出应用即丢弃。重试需重新审批并从头安装。")
+                                Text("重试需重新批准并从头安装。退出会丢弃草稿。")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
@@ -44,109 +84,147 @@ struct Manager: View {
                     detail(record)
                 } else {
                     ContentUnavailableView {
-                        appIcon
-                        Text("创建第一个工作区")
+                        AnchorIcon(size: 80)
+                        Text("还没有工作区")
                     } description: {
-                        Text("新工作区采用实验性系统盘，仅由 Android 手机按块解密。创建和运行均需手机批准，无法用密码恢复。")
+                        Text("新建工作区，或用原手机在这台 Mac 上恢复 GA05 加密备份。")
                     } actions: {
                         Button("新建工作区…", action: desktop.createMachine)
-                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .buttonStyle(.borderedProminent).controlSize(.large).disabled(!desktop.canManage)
+                        Button("从加密备份恢复…", action: desktop.restoreBackup)
+                            .disabled(!desktop.canRestoreVolume)
+                        if let reason = restoreIssue { Text(reason).font(.callout).foregroundStyle(.secondary) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 Divider()
-                Label("仅限测试数据 · 宿主机可能读取明文", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange).font(.callout).padding(12)
+                HStack(spacing: 12) {
+                    if desktop.runtime == nil { desktop.verificationStatus }
+                    Spacer(minLength: 0)
+                    Text("仅用可丢弃的测试数据").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 20).frame(minHeight: 42)
             }
-            .frame(minWidth: 570, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .task(id: desktop.records) { await desktop.measureStorage() }
-        .sheet(item: $desktop.editor) { target in
-            MachineEditor(desktop: desktop, target: target)
-                .interactiveDismissDisabled(desktop.installation != nil)
-        }
-        .sheet(item: $desktop.removal) { record in
-            RemovalConfirmation(desktop: desktop, record: record)
+            .frame(minWidth: 516, maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    @ViewBuilder private var appIcon: some View {
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 70, height: 70)
-                .accessibilityHidden(true)
-        } else {
-            Image(systemName: "lock.desktopcomputer")
-                .font(.system(size: 48, weight: .light)).foregroundStyle(Color.accentColor)
-                .accessibilityHidden(true)
-        }
+    private var restoreIssue: String? {
+        if desktop.backupInProgress { return "请等当前备份操作结束。" }
+        if desktop.runtime != nil { return "请先在虚拟机中正常关机。" }
+        if desktop.hasUnidentifiedWorkspaces { return "无法排除重复卷，请先处理无法识别的工作区。" }
+        if !desktop.canRestoreVolume { return "请确认原手机可在前台审批，并结束其他操作。" }
+        return nil
+    }
+
+    private func exportIssue(_ record: MachineRecord) -> String? {
+        if !record.isPhoneDisk || record.settings.phoneFormat != .ga05 { return "只支持原手机登记的 GA05 卷。" }
+        if desktop.runtime != nil { return "请先在虚拟机中正常关机。" }
+        if record.hasSavedSnapshot { return "请先恢复快照并正常关机。导出不会删除快照。" }
+        if desktop.backupInProgress { return "请等当前备份操作结束。" }
+        if !desktop.canManage { return "请确认原手机可在前台审批，并结束其他操作。" }
+        if !desktop.canExportVolume(record) { return "请用原手机启动工作区，并在虚拟机内正常关机一次。" }
+        return nil
     }
 
     private func usage(_ record: MachineRecord) -> String {
-        guard let storage = desktop.storage else { return "正在统计…" }
+        guard let storage = desktop.storage else { return desktop.runtime == nil ? "正在统计…" : "暂未统计" }
         return storage[record.id]?.allocatedText ?? "无法统计"
     }
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("工作区").font(.headline)
-                Spacer()
-                Text("\(desktop.records.count)").foregroundStyle(.secondary).monospacedDigit()
+            HStack(spacing: 8) {
+                AnchorIcon(size: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GrapheneAnchor").font(.headline)
+                    Text(AppVersion.label).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 18).frame(height: 52)
+            .padding(14)
             List(selection: Binding(get: { desktop.selection }, set: desktop.select)) {
-                ForEach(desktop.records) { record in
-                    Label {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(record.settings.name).lineLimit(1)
-                            Text(record.problem == nil ? "\(record.diskTitle) · \(usage(record))" : "配置异常")
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    } icon: {
-                        Image(systemName: record.problem == nil ? "desktopcomputer" : "exclamationmark.triangle")
-                            .font(.title3)
+                if let runtime = desktop.runtime {
+                    Section("运行中") {
+                        row(runtime, running: true)
+                            .onTapGesture(perform: desktop.returnToDesktop)
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint("回到正在运行的虚拟机桌面")
+                            .accessibilityAction { desktop.returnToDesktop() }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
-                    .contentShape(Rectangle()).tag(record.id).help(record.settings.name)
-                    .contextMenu {
-                        if record.problem == nil {
-                            if record.isPhoneDisk {
-                                Button("重命名与设置…", systemImage: "gearshape") {
-                                    desktop.select(record.id)
-                                    desktop.editMachine()
-                                }
-                            }
-                            Button("在访达中显示工作区", systemImage: "folder") { desktop.reveal(record, disk: false) }
-                            Button("在访达中显示\(record.diskTitle)", systemImage: "internaldrive") {
-                                desktop.reveal(record, disk: true)
-                            }
-                            Divider()
-                            Button("永久删除工作区…", systemImage: "trash", role: .destructive) {
-                                desktop.requestRemoval(of: record)
-                            }
-                        }
+                }
+                let remaining = desktop.records.filter { $0.id != desktop.runtime?.id }
+                if !remaining.isEmpty {
+                    Section(desktop.runtime == nil ? "工作区" : "其他工作区") {
+                        ForEach(remaining) { record in row(record, running: false) }
                     }
                 }
             }
             .listStyle(.sidebar).scrollContentBackground(.hidden)
+            .focused($listFocused).onAppear(perform: focusList)
+            .accessibilityLabel("工作区列表")
             if desktop.hasUnidentifiedWorkspaces {
                 Label("已隐藏无法确认归属的工作区。", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary).padding(14)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 14) {
-                Button(action: desktop.openPairing) { Label("锁定工作区列表", systemImage: "lock.iphone") }
-                Button(action: desktop.openVault) { Label("文件保护库…", systemImage: "lock.doc") }
+            VStack(alignment: .leading, spacing: 12) {
+                Button("新建工作区…", systemImage: "plus", action: desktop.createMachine)
+                    .disabled(!desktop.canManage).help("新建工作区 (⌘N)")
+                Button("从加密备份恢复…", systemImage: "square.and.arrow.down", action: desktop.restoreBackup)
+                    .disabled(!desktop.canRestoreVolume).help(restoreIssue ?? "需原手机单独批准")
+                Button("锁定应用", systemImage: "lock", action: desktop.lockApplication)
+                    .help("锁定整个应用 (⇧⌘L)")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .buttonStyle(.borderless).padding(14)
-            Divider()
-            Button(action: desktop.createMachine) {
-                Label("新建工作区…", systemImage: "plus.circle.fill").frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.borderless).controlSize(.large).padding(14).help("新建工作区 (⌘N)")
+            .buttonStyle(.borderless).frame(maxWidth: .infinity, alignment: .leading).padding(16)
         }
         .background(.bar)
+    }
+
+    private func row(_ record: MachineRecord, running: Bool) -> some View {
+        let status = running ? "运行中" : record.problem != nil ? "配置异常" :
+            record.hasSavedSnapshot ? "已保存快照" : usage(record)
+        return Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(record.settings.name).lineLimit(1).truncationMode(.middle)
+                Text(status).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            }
+        } icon: {
+            Image(systemName: running ? "play.circle.fill" : "desktopcomputer").font(.title3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
+        .contentShape(Rectangle()).tag(record.id).help(record.settings.name)
+        .contextMenu {
+            if running {
+                Button("回到桌面", systemImage: "desktopcomputer", action: desktop.returnToDesktop)
+                    .disabled(!desktop.canReturn)
+                Button(desktop.disconnectTitle, action: desktop.endSession).disabled(!desktop.canEndSession)
+                Divider()
+            }
+            if record.problem == nil {
+                Group {
+                    if record.isPhoneDisk {
+                        Button("重命名与设置…", systemImage: "gearshape") {
+                            desktop.select(record.id)
+                            if desktop.selected == record { desktop.editMachine() }
+                        }
+                    }
+                    Button("在访达中显示工作区", systemImage: "folder") { desktop.reveal(record, disk: false) }
+                    Button("在访达中显示系统盘", systemImage: "internaldrive") { desktop.reveal(record, disk: true) }
+                }
+                .disabled(!desktop.canManage)
+                Divider()
+                Button("导出加密卷…", systemImage: "square.and.arrow.up") {
+                    if desktop.canExportVolume(record) { desktop.exportVolume(record) }
+                }.disabled(!desktop.canExportVolume(record))
+                Button("从加密备份恢复…", systemImage: "square.and.arrow.down", action: desktop.restoreBackup)
+                    .disabled(!desktop.canRestoreVolume)
+                Divider()
+                Button("永久删除工作区…", systemImage: "trash", role: .destructive) {
+                    desktop.requestRemoval(of: record)
+                }.disabled(!desktop.canManage)
+            }
+        }
     }
 
     @ViewBuilder private func detail(_ record: MachineRecord) -> some View {
@@ -155,101 +233,153 @@ struct Manager: View {
                                    description: Text(problem))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            HStack {
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 30, weight: .regular))
+                    .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.settings.name).font(.title2.bold()).lineLimit(2)
+                        .help(record.settings.name).textSelection(.enabled)
+                    Text("macOS · \(MachineStore.guestCPUCount) 核 · \(MachineStore.guestMemoryGiB) GiB 内存")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
                 if record.isPhoneDisk {
-                    Label("已锁定", systemImage: "lock.fill").foregroundStyle(.secondary)
-                    Text(record.diskTitle).foregroundStyle(.secondary)
-                    Spacer()
                     Button(action: desktop.editMachine) {
-                        Label("重命名与设置…", systemImage: "gearshape")
+                        Label("设置…", systemImage: "gearshape")
                     }
-                    .help("编辑工作区 (⌘,)")
+                    .disabled(!desktop.canManage).help("重命名与设置 (⌘,)")
                 } else {
-                    Label(record.diskTitle, systemImage: "internaldrive").foregroundStyle(.orange)
-                    Spacer()
-                    Text("旧版工作区不支持编辑或启动").foregroundStyle(.secondary)
+                    Text("旧版工作区无法启动").foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 22).frame(height: 52)
+            .padding(.horizontal, 24).padding(.vertical, 16)
             Divider()
-            GeometryReader { bounds in
-                ScrollView {
-                    VStack(spacing: bounds.size.height < 500 ? 12 : 20) {
-                        VStack(spacing: 7) {
-                            if bounds.size.height >= 500 { appIcon }
-                            Text(record.settings.name).font(.title.bold()).lineLimit(2)
-                                .multilineTextAlignment(.center).textSelection(.enabled)
-                            Text("macOS   ·   4 核   ·   8 GiB 内存")
-                                .foregroundStyle(.secondary).font(.callout)
-                        }
-                        summary(record)
-                        if record.isPhoneDisk {
-                            if let reason = desktop.stopReason {
-                                Label("虚拟机已停止：\(reason)", systemImage: "exclamationmark.triangle")
-                                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                            }
-                            LaunchControls(desktop: desktop, record: record, resuming: false)
-                                .id(desktop.inputID)
-                        } else {
-                            HStack {
-                                Button("在访达中显示工作区", systemImage: "folder") { desktop.reveal(record, disk: false) }
-                                Button("永久删除工作区…", systemImage: "trash", role: .destructive) {
-                                    desktop.requestRemoval(of: record)
-                                }
-                            }
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if record.isPhoneDisk, let message = desktop.libraryNotice(for: record) {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxWidth: 474).padding(.horizontal, 26)
-                    .padding(.vertical, bounds.size.height < 500 ? 12 : 26)
-                    .frame(maxWidth: .infinity, minHeight: bounds.size.height)
+                    if let active = desktop.runtime {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if active.id == record.id {
+                                Label("正在运行 · 已接通整个系统盘", systemImage: "play.circle.fill")
+                                    .font(.headline)
+                                Text("返回列表不会暂停虚拟机。手机仍须持续在线验证。")
+                            } else {
+                                Label("“\(active.settings.name)”正在运行", systemImage: "desktopcomputer")
+                                    .font(.headline).fixedSize(horizontal: false, vertical: true)
+                                Text("一次只能运行一个工作区。请先回到桌面，保存工作并在虚拟机中正常关机。")
+                            }
+                            Button("回到桌面", systemImage: "arrow.right.circle", action: desktop.returnToDesktop)
+                                .buttonStyle(.borderedProminent).controlSize(.large).disabled(!desktop.canReturn)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if record.isPhoneDisk {
+                        LaunchControls(desktop: desktop, record: record)
+                            .id(desktop.inputID).disabled(!desktop.canManage)
+                    } else {
+                        HStack {
+                            Button("在访达中显示工作区", systemImage: "folder") { desktop.reveal(record, disk: false) }
+                            Button("永久删除工作区…", systemImage: "trash", role: .destructive) {
+                                desktop.requestRemoval(of: record)
+                            }
+                        }.disabled(!desktop.canManage)
+                    }
+                    summary(record)
+                    backup(record)
                 }
+                .frame(maxWidth: 640).padding(24).frame(maxWidth: .infinity)
             }
         }
     }
 
+    private func backup(_ record: MachineRecord) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("加密备份", systemImage: "externaldrive.badge.checkmark").font(.headline)
+            Text("仅限正常关机且无快照的 GA05 卷。导出和恢复分别需要原手机批准，备份只能在原 Mac 上恢复。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("导出加密卷…", systemImage: "square.and.arrow.up", action: desktop.exportSelectedVolume)
+                    .disabled(!desktop.canExportVolume(record))
+                Button("从加密备份恢复…", systemImage: "square.and.arrow.down", action: desktop.restoreBackup)
+                    .disabled(!desktop.canRestoreVolume)
+            }
+            let issue = exportIssue(record)
+            let restore = restoreIssue
+            Group {
+                if let issue, issue == restore {
+                    Text("导出和恢复：\(issue)")
+                } else {
+                    if let issue { Text("导出：\(issue)") }
+                    if let restore { Text("恢复：\(restore)") }
+                }
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func summary(_ record: MachineRecord) -> some View {
         let settings = record.settings
-        return VStack(spacing: 10) {
-            HStack {
-                Label("硬盘实际占用", systemImage: "internaldrive")
-                Spacer()
-                Text(usage(record)).monospacedDigit().fontWeight(.medium)
+        let running = desktop.runtime?.id == record.id
+        return VStack(alignment: .leading, spacing: 12) {
+            summaryRow("系统盘", icon: record.isPhoneDisk ? "lock" : "internaldrive") {
+                if record.isPhoneDisk { Text(running ? "整卷已接通" : "已锁定") }
+                else { Text(record.diskTitle).foregroundStyle(.orange) }
                 if let size = desktop.storage?[record.id] {
-                    Text("· 系统盘容量 \(size.capacityText)").foregroundStyle(.secondary)
+                    Text("· \(size.capacityText)").monospacedDigit().foregroundStyle(.secondary)
                 }
+            }
+            Divider()
+            summaryRow("工作区占用", icon: "internaldrive") {
+                Text(usage(record)).monospacedDigit()
             }
             .help("按整个工作区已分配的磁盘块统计，不含共用安装镜像。APFS 共享块可能影响实际可释放空间。")
             Divider()
-            DisclosureGroup("存储位置") {
+            summaryRow("网络", icon: settings.sharedNetwork ? "network" : "network.slash") {
+                Text(settings.sharedNetwork ? "共享 Mac 网络" : "离线")
+            }
+            Divider()
+            summaryRow("时钟", icon: "clock") {
+                Text(settings.timeZoneID ?? "跟随本机").foregroundStyle(.secondary)
+                WorkspaceClock(settings: settings)
+            }
+            if !running && record.hasSavedSnapshot {
+                Divider()
+                Label("已保存加密快照", systemImage: "lock.doc")
+            } else if record.isPhoneDisk {
+                Divider()
+                summaryRow("验证中断时", icon: "lock.shield") {
+                    Text(settings.effectiveFreezePolicy.title)
+                }
+            }
+            Divider()
+            DisclosureGroup("系统盘详情与存储位置") {
+                if record.isPhoneDisk {
+                    PhoneDiskInfo(format: settings.phoneFormat, volumeLabel: settings.volumeLabel)
+                        .padding(.top, 8)
+                    FreezePolicyNotice(policy: settings.effectiveFreezePolicy)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 location("工作区", record: record, disk: false)
                 location(record.diskTitle, record: record, disk: true)
             }
-            Divider()
-            HStack {
-                Label("网络", systemImage: settings.sharedNetwork ? "network" : "network.slash")
-                Spacer()
-                Text(settings.sharedNetwork ? "共享本机网络 (NAT)" : "离线 · 无网卡")
-            }
-            Divider()
-            HStack {
-                Label("控制端时钟", systemImage: "clock")
-                Spacer()
-                Text(settings.timeZoneID ?? "跟随本机 · \(settings.zone.identifier)").lineLimit(1)
-                WorkspaceClock(settings: settings).fontWeight(.medium)
-            }
-            if record.isPhoneDisk {
-                Divider()
-                PhoneDiskInfo(volumeID: settings.phoneVolumeID)
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("冻结时：\(settings.effectiveFreezePolicy.title)", systemImage: "exclamationmark.triangle")
-                        .fontWeight(.medium)
-                    FreezePolicyNotice(policy: settings.effectiveFreezePolicy)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
         }
-        .padding(16).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .padding(16)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .id(record.id)
+    }
+
+    private func summaryRow(_ title: String, icon: String, @ViewBuilder value: () -> some View) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(title)
+            Spacer(minLength: 8)
+            value()
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func location(_ name: String, record: MachineRecord, disk: Bool) -> some View {
@@ -259,12 +389,32 @@ struct Manager: View {
                 Text(name).fontWeight(.medium)
                 Spacer()
                 Button("在访达中显示", systemImage: "folder") { desktop.reveal(record, disk: disk) }
-                    .buttonStyle(.link).accessibilityLabel("在访达中显示\(name)")
+                    .buttonStyle(.link).disabled(!desktop.canManage).accessibilityLabel("在访达中显示\(name)")
             }
             Text(url.path).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 8)
+    }
+}
+
+private struct ActiveDevices: View {
+    @ObservedObject var access: WorkspaceAccess
+
+    var body: some View {
+        if access.sharedFolder != nil || access.attached != nil {
+            HStack(spacing: 12) {
+                if access.sharedFolder != nil {
+                    Label("只读共享中", systemImage: "folder.badge.person.crop")
+                    Button("停止共享", action: access.stopSharing).disabled(access.stoppingShare)
+                }
+                if access.attached != nil {
+                    Label("USB 已接入虚拟机", systemImage: "cable.connector")
+                    Button("断开并归还本机", action: access.returnToMac).disabled(access.busy)
+                }
+            }
+            .padding(.vertical, 6)
+        }
     }
 }
 
@@ -277,12 +427,25 @@ private struct RemovalConfirmation: View {
 
     private var requiresPassword: Bool { !record.isPhoneDisk && record.settings.passwordCheck != nil }
 
+    private var removalNotice: String {
+        switch record.settings.phoneFormat {
+        case .ga02: return "删除本机文件无法收回已交付的明文。"
+        case .ga04: return "删除本机文件无法收回已交付的页密钥和明文。"
+        case .ga05: return "删除本机文件无法收回已交付的明文或工作密钥。密钥一旦泄露，仍可离线解密整卷的历史和后续版本。"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("永久删除工作区“\(record.settings.name)”？", systemImage: "trash")
                 .font(.title3.bold()).fixedSize(horizontal: false, vertical: true)
             Text("将永久删除整个工作区，包括系统盘、应用和设置。文件不会进入废纸篓，此操作无法撤销。安装镜像将保留。")
                 .fixedSize(horizontal: false, vertical: true)
+            if record.isPhoneDisk {
+                Text("\(record.diskTitle) · \(record.diskURL.lastPathComponent)")
+                Text(removalNotice)
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
             if let size = desktop.storage?[record.id] {
                 Text("硬盘实际占用：\(size.allocatedText)").fontWeight(.medium)
             }
@@ -331,7 +494,7 @@ private struct RemovalConfirmation: View {
 struct LaunchControls: View {
     @ObservedObject var desktop: Desktop
     let record: MachineRecord
-    let resuming: Bool
+    private var resuming: Bool { record.hasSavedSnapshot }
     @State private var guestPassword = ""
     @State private var confirmation = ""
     @State private var includeTimeTool = false
@@ -340,70 +503,60 @@ struct LaunchControls: View {
 
     private var canProvision: Bool { !resuming && desktop.supportsSetup(record) }
     private var quick: Bool { canProvision && (quickChoice ?? desktop.preferQuickSetup) }
-    private var restoringSnapshot: Bool {
-        guard resuming, case .paused(let report) = desktop.state else { return false }
-        return report.saveDuration != nil
-    }
-
     var body: some View {
         if record.isPhoneDisk, record.problem == nil {
-            VStack(spacing: 12) {
-                if resuming {
-                    PhoneDiskInfo(volumeID: record.settings.phoneVolumeID, restoringSnapshot: restoringSnapshot)
-                }
-                if let code = desktop.approvalCode {
-                    Text("请在 Android 上批准本次运行").font(.title2.bold())
-                    PhoneDiskApproval(desktop: desktop, code: code)
-                } else {
-                    controls
-                }
-            }
+            controls
         }
     }
 
     private var controls: some View {
         VStack(spacing: 12) {
-            if !resuming {
-                Toggle("本次启动附带客机时间设置工具", isOn: $includeTimeTool)
-                    .help("只读设置盘，不共享宿主机目录。登录客机后可手动应用时区、时钟格式与自动校时选项。")
-                if includeTimeTool {
-                    Text("登录后，在访达中打开 AnchorTime 设置盘并确认更改。")
-                        .font(.callout).foregroundStyle(.secondary)
+            if canProvision {
+                Picker("首次开机", selection: Binding(get: { quick }, set: { quickChoice = $0 })) {
+                    Text("快速设置").tag(true)
+                    Text("手动设置").tag(false)
                 }
-                if canProvision {
-                    Picker("首次开机", selection: Binding(get: { quick }, set: { quickChoice = $0 })) {
-                        Text("快速设置").tag(true)
-                        Text("手动设置").tag(false)
-                    }
-                    .pickerStyle(.segmented).frame(maxWidth: 320)
-                    .onChange(of: quickChoice) { clearInputs() }
-                    if quick {
-                        Text("密码仅用于登录客机账户 lab，不能解锁或恢复系统盘。不启用自动登录或 SSH。")
-                            .foregroundStyle(.secondary).font(.callout).multilineTextAlignment(.center)
-                        SecureField("客机登录密码", text: $guestPassword).frame(maxWidth: 300)
-                        SecureField("再次输入客机登录密码", text: $confirmation).frame(maxWidth: 300)
-                    } else {
-                        Text("开机后在客机中完成设置。首次开机后不能再使用快速设置。")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
+                .pickerStyle(.segmented).frame(maxWidth: 320)
+                .onChange(of: quickChoice) { clearInputs() }
+                if quick {
+                    Text("密码只用于虚拟机账户 lab，不能解锁系统盘。")
+                        .foregroundStyle(.secondary).font(.callout).multilineTextAlignment(.center)
+                    SecureField("客机登录密码", text: $guestPassword).frame(maxWidth: 300)
+                    SecureField("再次输入客机登录密码", text: $confirmation).frame(maxWidth: 300)
+                } else {
+                    Text("首次开机后无法再使用快速设置。")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
             if let issue { Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
-            Button(action: submit) {
-                Label(launchTitle,
-                      systemImage: "play.fill")
-                    .padding(.horizontal, 10)
+            HStack(spacing: 12) {
+                if resuming {
+                    Button("删除快照…", role: .destructive) { desktop.confirmDiscardSnapshot(record) }
+                    Spacer()
+                } else if record.settings.effectiveFreezePolicy != .snapshot {
+                    Menu {
+                        Toggle("附带时间设置工具", isOn: $includeTimeTool)
+                    } label: {
+                        Label(includeTimeTool ? "已附带时间工具" : "启动选项", systemImage: "slider.horizontal.3")
+                    }
+                    .fixedSize().help("启动时可附带只读设置盘，用于调整虚拟机的时区和时钟。")
+                    Spacer()
+                }
+                Button(action: submit) {
+                    Label(launchTitle, systemImage: "play.fill").padding(.horizontal, 10)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(quick && (guestPassword.isEmpty || confirmation.isEmpty))
+                .help(resuming ? "请求原手机批准恢复" : "请求手机批准后全屏启动")
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(quick && (guestPassword.isEmpty || confirmation.isEmpty))
         }
         .textFieldStyle(.roundedBorder)
     }
 
     private var launchTitle: String {
-        if restoringSnapshot { return "请求原安全机授权并恢复快照" }
-        if resuming { return "请求手机授权并恢复" }
-        return quick ? "请求手机授权并快速设置" : "请求手机授权并进入全屏"
+        if resuming { return "恢复快照" }
+        return quick ? "启动并快速设置" : "启动工作区"
     }
 
     private func clearInputs() {
@@ -413,6 +566,7 @@ struct LaunchControls: View {
     }
 
     private func submit() {
+        guard desktop.canManage, desktop.selected == record else { return }
         guard !quick || guestPassword == confirmation else {
             clearInputs()
             issue = "两次输入的客机登录密码不一致。"

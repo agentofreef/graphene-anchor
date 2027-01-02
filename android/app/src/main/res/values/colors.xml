@@ -1,0 +1,9 @@
+<resources>
+    <!-- Vercel Geist light palette. Use the darker tones for small text. -->
+    <color name="approval_green">#297A3A</color>
+    <color name="approval_fill">#45A557</color>
+    <color name="approval_soft">#EFFBEF</color>
+    <color name="timer_blue">#0062D1</color>
+    <color name="timer_soft">#F0F7FF</color>
+    <color name="check_warning">#A35200</color>
+</resources>

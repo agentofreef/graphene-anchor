@@ -43,29 +43,9 @@ private final class VaultSession: @unchecked Sendable {
 
 @MainActor final class VaultWarnings: ObservableObject {
     static let shared = VaultWarnings()
-    @Published var pending: [String] = []
+    @Published var pending = PhoneReports()
     fileprivate var transfers = 0
     var busy: Bool { transfers > 0 }
-
-    func allowExit() -> Bool {
-        if busy {
-            let alert = NSAlert()
-            alert.messageText = "正在核对文件交付结果"
-            alert.informativeText = "已请求停止操作。请等待核对完成后再退出。"
-            alert.runModal()
-            return false
-        }
-        while let message = pending.first {
-            let alert = NSAlert()
-            alert.messageText = "请核对文件交付结果"
-            alert.informativeText = message
-            alert.addButton(withTitle: "返回应用")
-            alert.addButton(withTitle: "已知晓")
-            guard alert.runModal() == .alertSecondButtonReturn else { return false }
-            pending.removeFirst()
-        }
-        return true
-    }
 }
 
 @MainActor private struct VaultPreview: NSViewRepresentable {
@@ -297,8 +277,12 @@ private final class VaultSession: @unchecked Sendable {
             stop(permission == .protectFile ? "已保护 \(delivered)，原件未删除。" : "已导出 \(completed.count) 项：\(delivered)。副本不再受保护。")
         } catch {
             let report = VaultInterruption(error, cancellation: current.cancellation, permission: permission, completed: completed)
-            stop(report.message)
-            if report.needsAcknowledgement { VaultWarnings.shared.pending.append(report.message) }
+            if report.needsAcknowledgement {
+                VaultWarnings.shared.pending.append(report.message, phone: pin.fingerprint)
+                stop("操作已中断，请核对交付结果。")
+            } else {
+                stop(report.message)
+            }
         }
         refresh()
     }
@@ -309,18 +293,27 @@ private final class VaultSession: @unchecked Sendable {
     @StateObject private var model: VaultController
     @ObservedObject private var warnings = VaultWarnings.shared
 
-    init(store: MachineStore, epoch: UUID, pin: PhonePin) {
+    private let login: @MainActor () -> PhoneReports.Login?
+
+    init(store: MachineStore, epoch: UUID, pin: PhonePin, login: @escaping @MainActor () -> PhoneReports.Login?) {
+        self.login = login
         _model = StateObject(wrappedValue: VaultController(store: store, epoch: epoch, pin: pin))
     }
 
+    private var pending: PhoneReports.Presentation? {
+        guard warnings.pending.count > 0 else { return nil }
+        return warnings.pending.first(for: login())
+    }
+
     var body: some View {
+        let report = pending
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("文件保护库", systemImage: "lock.doc").font(.title2.weight(.semibold))
+                Label("加密文件", systemImage: "lock.doc").font(.title2.weight(.semibold))
                 Spacer()
                 Button("关闭") { model.stop("已关闭。"); dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("独立于系统盘 · 每个文件为不可变版本 1 · 1 字节至 1 MiB · 每批最多导出 4 个")
+            Text("每个文件 1 字节至 1 MiB · 每次最多导出 4 个")
                 .font(.callout).foregroundStyle(.secondary)
             if let preview = model.preview {
                 ScrollView {
@@ -338,13 +331,13 @@ private final class VaultSession: @unchecked Sendable {
                 } else if model.busy && model.preview == nil {
                     ProgressView().controlSize(.small)
                 }
-                Text(verbatim: model.busy ? model.status : warnings.pending.first ?? model.status)
+                Text(verbatim: model.busy ? model.status : report?.message ?? model.status)
                     .font(.callout).fixedSize(horizontal: false, vertical: true).privacySensitive()
                 Spacer()
                 if model.busy {
                     Button(model.preview == nil ? "取消操作" : "结束预览") { model.stop("本次操作已结束。") }
-                } else if !warnings.pending.isEmpty {
-                    Button("已知晓") { warnings.pending.removeFirst() }
+                } else if let report {
+                    Button("已知晓") { warnings.pending.acknowledge(report, current: login()) }
                 }
             }.frame(minHeight: 38)
             Divider()
@@ -373,7 +366,7 @@ private final class VaultSession: @unchecked Sendable {
             }
             .overlay {
                 if model.items.isEmpty {
-                    ContentUnavailableView("尚无受保护文件", systemImage: "lock.doc", description: Text("导入后按随机 ID 列出，原件仍在原位置。"))
+                    ContentUnavailableView("还没有加密文件", systemImage: "lock.doc", description: Text("导入将创建加密副本，原件保留。"))
                 }
             }
             HStack {
@@ -385,7 +378,7 @@ private final class VaultSession: @unchecked Sendable {
                 Button("明文导出 \(model.selected.count) 项…", action: model.beginExport)
                     .disabled(!(1...VaultItem.batchLimit).contains(model.selected.count))
             }
-        }.disabled(model.busy || !warnings.pending.isEmpty)
+        }.disabled(model.busy || pending != nil)
     }
 
     private var exportForm: some View {
@@ -405,6 +398,6 @@ private final class VaultSession: @unchecked Sendable {
                 Button("选取文件夹并申请导出…") { model.choose(exporting: true) }
                     .disabled(!model.names.values.allSatisfy(VaultDirectory.validName))
             }
-        }.disabled(model.busy || !warnings.pending.isEmpty)
+        }.disabled(model.busy || pending != nil)
     }
 }

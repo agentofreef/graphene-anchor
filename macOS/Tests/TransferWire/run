@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/transfer-wire.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+flags=(-swift-version 5 -target "$(uname -m)-apple-macosx14.0" -parse-as-library -O)
+xcrun swiftc "${flags[@]}" ../../TransferWire.swift Tests.swift -o "$stage/tests"
+xcrun swiftc "${flags[@]}" -D TRANSFER_WIRE_TEST_COPY ../../TransferWire.swift Tests.swift -o "$stage/copy"
+(
+    cd -P "$stage"
+    ./tests "$@"
+    ./copy
+)

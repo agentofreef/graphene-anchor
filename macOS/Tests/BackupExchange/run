@@ -1,0 +1,54 @@
+#!/bin/bash
+# Interactive GA05 test. Never use an attached physical Android device,
+# a signed-in emulator or the operator's GrapheneAnchor workspace.
+set -euo pipefail
+umask 077
+ulimit -c 0
+here=$(cd "$(dirname "$0")" && pwd -P)
+mac=$(cd "$here/../.." && pwd -P)
+serial=${1:-}
+mode=${2:-roundtrip}
+if [[ $# -gt 2 || ! $serial =~ ^emulator-[0-9]+$ ]]; then
+    echo 'usage: run emulator-PORT [roundtrip|deny|timeout|tamper|cancel]' >&2
+    exit 2
+fi
+case $mode in roundtrip|deny|timeout|tamper|cancel) ;; *) exit 2 ;; esac
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
+adb="$sdk/platform-tools/adb"
+app=local.grapheneanchor.phone
+transport=$("$adb" devices -l | awk -v serial="$serial" '$1 == serial && $2 == "device" {
+    for (i=3; i<=NF; i++) if ($i ~ /^transport_id:/) { split($i, f, ":"); print f[2] }
+}')
+[[ $transport =~ ^[0-9]+$ ]]
+phone() { "$adb" -t "$transport" "$@"; }
+[[ $(phone get-serialno) == "$serial" ]]
+[[ $(phone emu avd name | tr -d '\r' | head -1) == GrapheneAnchor_Lab ]]
+[[ $(phone shell getprop ro.hardware | tr -d '\r') == ranchu ]]
+[[ $(phone shell getprop ro.product.name | tr -d '\r') == sdk_gphone* ]]
+# An explicit disposable instance prevents a test registration from
+# making the user's normal emulator unusable.
+port=${serial#emulator-}
+ps -ww -axo args= | awk -v port="$port" '
+/qemu-system-|\/emulator / && /-read-only/ && /-avd GrapheneAnchor_Lab/ {
+    for (i=1; i<NF; i++) if ($i=="-port" && $(i+1)==port) found=1
+}
+END {exit !found}' || { echo '需要单独启动带 -read-only 和 -port 的实验模拟器。' >&2; exit 1; }
+phone shell run-as "$app" test ! -e files/clients.bin || { echo '模拟器已登记，请使用新的临时实例。' >&2; exit 1; }
+stage=$(mktemp -d /private/tmp/AnchorBackupTest.XXXXXXXX)
+control=0
+data=0
+finish() {
+    local outcome=$?
+    if [[ $control == 1 ]]; then phone forward --remove tcp:39443 || true; fi
+    if [[ $data == 1 ]]; then phone forward --remove tcp:39444 || true; fi
+    rm -rf "$stage"
+    exit "$outcome"
+}
+trap finish EXIT
+phone forward --no-rebind tcp:39443 tcp:39443
+control=1
+phone forward --no-rebind tcp:39444 tcp:39444
+data=1
+echo '仅限临时模拟器，逐次核对完整核对码。在「绑定 Mac」点击「手动登记」。'
+phone exec-out run-as "$app" cat files/phone.pin |
+    GA_SIMULATOR_MEMORY_SIGNING=1 "$mac/lab" backup-exchange-test "$stage" "$mode"

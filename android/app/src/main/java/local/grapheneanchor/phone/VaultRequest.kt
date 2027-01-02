@@ -63,14 +63,13 @@ private fun parseVault(permission: Permission, manifest: ByteArray): List<VaultE
         val length = input.short.toInt()
         require(length in 0..1023)
         val label = input.field(length).decodeToString(throwOnInvalidSequence = true)
-        when (permission) {
-            Permission.PROTECT -> require(validComponent(label))
-            Permission.PREVIEW -> require(label.isEmpty() && size <= MAX_PREVIEW)
-            Permission.EXPORT -> {
+        when {
+            permission == Permission.PROTECT -> require(validComponent(label))
+            permission == Permission.PREVIEW -> require(label.isEmpty() && size <= MAX_PREVIEW)
+            permission == Permission.EXPORT -> {
                 require(label.startsWith('/') && label.drop(1).split('/').all(::validComponent))
                 require(targets.add(Normalizer.normalize(label, Normalizer.Form.NFC).lowercase()))
             }
-            else -> error("Not a vault permission")
         }
         VaultEntry(hex.formatHex(id), size, digest, label)
     }.also { require(!input.hasRemaining()) }

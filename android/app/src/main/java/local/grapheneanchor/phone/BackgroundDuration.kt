@@ -4,24 +4,22 @@ import android.content.Context
 
 internal class BackgroundDuration(context: Context) {
     companion object {
-        const val DEFAULT_SECONDS = 1_200
-        const val MAX_SECONDS = 1_200
+        const val DEFAULT_SECONDS = 20 * 60
+        val PRESETS_SECONDS = listOf(5, 10, 20, 30, 60, 120, 180).map { it * 60 }
+        val MAX_SECONDS = PRESETS_SECONDS.last()
         private const val KEY = "duration_seconds"
 
-        fun parse(text: String): Int? {
-            if (text.isEmpty() || !text.all(Char::isDigit)) return null
-            return text.toIntOrNull()?.takeIf { it in 1..MAX_SECONDS }
-        }
+        fun fromStored(seconds: Int) = if (seconds in PRESETS_SECONDS) seconds else DEFAULT_SECONDS
     }
 
     private val preferences = context.getSharedPreferences("verification", Context.MODE_PRIVATE)
 
     val seconds: Int
-        get() = preferences.getInt(KEY, DEFAULT_SECONDS).takeIf { it in 1..MAX_SECONDS } ?: DEFAULT_SECONDS
+        get() = fromStored(preferences.getInt(KEY, DEFAULT_SECONDS))
 
-    fun save(text: String): Boolean {
-        val next = parse(text) ?: return false
-        preferences.edit().putInt(KEY, next).apply()
+    fun save(seconds: Int): Boolean {
+        if (seconds !in PRESETS_SECONDS) return false
+        preferences.edit().putInt(KEY, seconds).apply()
         return true
     }
 }

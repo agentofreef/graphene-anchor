@@ -37,6 +37,9 @@ internal class PhoneIdentity private constructor(
     val pin = PublicPin(material)
 
     companion object {
+        fun exporterLabel(bluetooth: Boolean) =
+            if (bluetooth) "EXPORTER-GrapheneAnchor-BLE-v1" else "EXPORTER-Channel-Binding"
+
         fun point(key: ECPublicKey): ByteArray {
             require(key.params.curve.field.fieldSize == 256)
             return byteArrayOf(4) + key.w.affineX.coordinate() + key.w.affineY.coordinate()
@@ -96,10 +99,10 @@ internal class PhoneIdentity private constructor(
         return socket
     }
 
-    fun binding(socket: SSLSocket): ByteArray {
+    fun binding(socket: SSLSocket, bluetooth: Boolean = false): ByteArray {
         socket.startHandshake()
         check(socket.session.protocol == "TLSv1.3")
-        return checkNotNull(SSLSockets.exportKeyingMaterial(socket, "EXPORTER-Channel-Binding", null, 32))
+        return checkNotNull(SSLSockets.exportKeyingMaterial(socket, exporterLabel(bluetooth), null, 32))
     }
 }
 

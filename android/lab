@@ -80,7 +80,7 @@ if [[ $mode == pair ]]; then
         ln -n "$temporary" phone.pin || fail '无法安全保存 phone.pin。'
         echo "已保存 $avd 的公开配对材料：$library/phone.pin"
     fi
-    echo '首次登记：Android「连接设置」→「手动登记（含模拟器）」→ Mac「重置并重新登记…」→「请求重新登记」（保留绑定）。核对手机资料 ID、Mac 签名 ID 和本次 8 位核对码，一致才在 Android 点「登记设备」。已登记请在 Mac 点「解锁」。'
+    echo '首次登记选「手动登记」→ Mac「重置并重新登记…」→「请求重新登记」（保留绑定）。核对手机资料 ID、Mac 签名 ID 和本次 8 位核对码，一致才在 Android 点「登记设备」。已登记请在 Mac 点「解锁应用」。'
     exit 0
 fi
 
@@ -131,4 +131,4 @@ for port in tcp:39443 tcp:39444; do
         fail "$port 已有其他转发，拒绝覆盖。"
     fi
 done
-echo "已转发本机 39443、39444 到 ${avd}。首次使用请运行 ./android/lab pair 固定公开资料，再按提示手动登记 Mac。"
+echo "已转发本机 39443、39444 到 ${avd}。专用模拟器自动使用本机回环。首次使用请运行 ./android/lab pair 固定公开资料，再按提示手动登记 Mac。"

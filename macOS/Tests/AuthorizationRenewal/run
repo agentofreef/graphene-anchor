@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-renewal.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+# Keep the test extension in the same file as private PhoneSession only in this executable.
+cat ../../PhoneAuthorization.swift BackupTests.swift Tests.swift > "$stage/Authorization.swift"
+sources=(../../{Machine,EncryptedDisk,BlockBridge,VolatilePlatform,RuntimeGuard}.swift
+         ../../Phone{BackupAuthorization,BlockLink,Continuation,CryptoIPC,Disk,MacInfo,Memory,Pairing,Power,Protocol,SnapshotArchive,SnapshotKey,Storage,TLS,VerificationStatus}.swift
+         ../../CryptoService/{KeyChannel,SessionDisk}.swift)
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -D LAB_INSTALLER \
+    "${sources[@]}" "$stage/Authorization.swift" -o "$stage/tests"
+"$stage/tests"

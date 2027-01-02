@@ -48,8 +48,8 @@ enum Bench {
             throw LabError("input")
         }
         let config = VZVirtualMachineConfiguration()
-        config.cpuCount = 4
-        config.memorySize = 8 << 30
+        config.cpuCount = MachineStore.guestCPUCount
+        config.memorySize = MachineStore.guestMemorySize
         let kernel = URL(fileURLWithPath: "/Applications/Docker.app/Contents/Resources/linuxkit/kernel")
         let loader = VZLinuxBootLoader(kernelURL: kernel)
         loader.commandLine = "console=hvc0 root=/dev/vda rootfstype=iso9660 ro init=/init panic=-1 loglevel=3"
@@ -68,6 +68,7 @@ enum Bench {
         config.platform = platform
         try config.validate()
         try config.validateSaveRestoreSupport()
+        print("Linux VM \(config.cpuCount) vCPU, \(config.memorySize >> 30) GiB")
 
         let machine = VZVirtualMachine(configuration: config)
         phase = "snapshot"

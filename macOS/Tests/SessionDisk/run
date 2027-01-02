@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cd "$(dirname "$0")"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ga05-tests.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -O \
+    ../../PhoneMemory.swift ../../CryptoService/SessionDisk.swift Tests.swift -o "$tmp/tests"
+"$tmp/tests" "$tmp/System.ga05"

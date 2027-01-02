@@ -112,39 +112,4 @@ enum MacInfoCollector {
         }
         return progress.1 == "Encryption" ? "正在加密" : "正在解密"
     }
-
-    static func macAddress(for localIPv4: String) -> String? {
-        guard (7...15).contains(localIPv4.utf8.count) else { return nil }
-        let octets = localIPv4.split(separator: ".").compactMap { UInt8($0) }
-        guard octets.count == 4, octets.map(String.init).joined(separator: ".") == localIPv4,
-              octets[0] != 0, octets[0] != 127, octets[0] < 224 else { return nil }
-
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let head else { return nil }
-        defer { freeifaddrs(head) }
-        let interfaces = sequence(first: head) { $0.pointee.ifa_next }
-        let matches = interfaces.filter { entry in
-            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == AF_INET,
-                  Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { return false }
-            let ipv4 = UnsafeRawPointer(address).loadUnaligned(as: sockaddr_in.self).sin_addr
-            return withUnsafeBytes(of: ipv4) { $0.elementsEqual(octets) }
-        }
-        guard matches.count == 1, let name = matches[0].pointee.ifa_name,
-              matches[0].pointee.ifa_flags & UInt32(IFF_UP | IFF_LOOPBACK) == UInt32(IFF_UP) else { return nil }
-        let links = interfaces.filter { entry in
-            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == AF_LINK,
-                  let candidate = entry.pointee.ifa_name else { return false }
-            return strcmp(name, candidate) == 0
-        }
-        guard links.count == 1, let address = links[0].pointee.ifa_addr,
-              let headerSize = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data),
-              Int(address.pointee.sa_len) >= headerSize else { return nil }
-        var header = sockaddr_dl()
-        memcpy(&header, address, headerSize)
-        let offset = headerSize + Int(header.sdl_nlen)
-        guard header.sdl_alen == 6, offset + 6 <= Int(header.sdl_len) else { return nil }
-        let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(address).advanced(by: offset), count: 6)
-        guard bytes[0] & 1 == 0, !bytes.allSatisfy({ $0 == 0 }), !bytes.elementsEqual([2, 0, 0, 0, 0, 0]) else { return nil }
-        return bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
-    }
 }

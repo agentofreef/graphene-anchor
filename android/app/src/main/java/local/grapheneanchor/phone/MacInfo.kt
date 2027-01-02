@@ -7,13 +7,15 @@ import java.io.StringReader
 
 internal class MacInfo private constructor(values: Map<String, String>, peer: String?) {
     val model = values["model"] ?: values["modelIdentifier"] ?: "Mac"
+    val security = MacSecurity.from(values)
     val sections = layout.map { (section, fields) ->
-        section to fields.map { (key, label) ->
+        section to fields.filterNot { it.first in highlighted }.map { (key, label) ->
             label to (if (key == "peer") peer else values[key]).orEmpty().ifEmpty { "未知" }
         }
     }
 
     companion object {
+        private val highlighted = setOf("secureBoot", "sip", "ssv")
         private val layout = listOf(
             "网络" to listOf(
                 "peer" to "连接来源 IP", "ip" to "Mac IP", "mac" to "网卡 MAC 地址"

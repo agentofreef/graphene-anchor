@@ -12,7 +12,7 @@ finish() {
         status=1
     fi
     if (( status == 0 )); then
-        echo 'Linux 4 vCPU / 8 GiB / 7.5 GiB payload: PASS'
+        echo 'Linux snapshot load, 7.5 GiB payload passed'
     else
         echo "Linux snapshot load: FAIL ($phase)"
     fi

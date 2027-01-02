@@ -36,7 +36,7 @@ struct VerificationCode: View {
                 .privacySensitive()
                 .accessibilityLabel("核对码")
                 .accessibilityValue(Text(verbatim: code).speechSpellsOutCharacters())
-            Text("请核对全部 8 位。任一位不一致，请拒绝请求。")
+            Text("请核对手机上的 8 位核对码")
                 .font(.callout).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -46,7 +46,7 @@ extension FreezePolicy {
     var title: String {
         switch self {
         case .stop: return "立即停机，丢弃未保存的进度"
-        case .snapshot: return "尝试保存加密快照后停机"
+        case .snapshot: return "保存加密快照"
         }
     }
 }
@@ -58,15 +58,10 @@ struct FreezePolicyNotice: View {
         VStack(alignment: .leading, spacing: 6) {
             switch policy {
             case .stop:
-                Text("隔离后强制停机，相当于断电。未保存的进度会丢失，系统盘保留，但正在写入的数据可能损坏。下次须由原安全机批准后冷启动。")
+                Text("强制停机会丢失未保存的进度，可能损坏正在写入的数据。系统盘保留。")
             case .snapshot:
-                Text("先隔离，再尝试保存。磁盘异常、Mac 休眠、保存失败或超时将丢弃进度并强制停机。")
-                Text("快照仅限本次会话，退出即丢弃。恢复须原安全机重新批准。启动前需额外预留约 10 GiB 内存。")
-                Text("快照由本机密钥加密，暂存在专用内存盘，不能防范已被控制的 Mac。")
-                    .foregroundStyle(.secondary)
+                Text("快照加密保存在磁盘上，恢复需原手机批准。")
             }
-            Text("P0 仅限可丢弃的测试数据。关机不能证明内存已擦除。")
-                .foregroundStyle(.secondary)
         }
         .font(.callout)
         .fixedSize(horizontal: false, vertical: true)
@@ -74,26 +69,31 @@ struct FreezePolicyNotice: View {
 }
 
 struct PhoneDiskInfo: View {
-    let volumeID: Data?
+    let format: PhoneDiskFormat
+    var volumeLabel: String?
     var restoringSnapshot = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if restoringSnapshot {
-                Label("已保存加密快照，退出应用即丢弃", systemImage: "lock.fill")
-                Text("恢复前须由原安全机重新批准读写整个系统盘，并验证原卷已接通。")
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
-            } else {
-                Label("系统盘仅由 Android 手机按块解密（实验）", systemImage: "lock.fill")
-                Text("创建、启动和恢复时，需在手机上批准访问整个系统盘。运行期间手机须保持在线。无法用密码恢复数据。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if let volumeID {
-                Text("卷 ID 前 16 位（供审批时核对）").font(.callout)
-                Text(volumeID.prefix(8).map { String(format: "%02X", $0) }.joined())
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            Label("\(format.title) · 整盘读写", systemImage: "lock.fill")
+                .help(format.notice)
+            if let volumeLabel {
+                Text("卷 ID  \(volumeLabel)")
+                    .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Group {
+                switch format {
+                case .ga02:
+                    Text("密钥留在手机。Mac 能读取并保留明文。")
+                case .ga04:
+                    Text("手机按需发送页密钥。Mac 留存的密钥仍可解密对应版本。")
+                case .ga05:
+                    Text("每次批准都向 Mac 发送同一把整卷工作密钥。每 2 秒验证一次，密钥本身不过期。泄露会影响历史及后续版本。")
+                }
+                if restoringSnapshot { Text("恢复成功后自动删除快照。") }
+            }
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -105,11 +105,9 @@ struct PhoneDiskApproval: View {
 
     var body: some View {
         if code.isEmpty {
-            ProgressView("正在连接 Android…")
+            ProgressView("正在连接手机…")
         } else {
             VerificationCode(code: code)
-            Text("还请核对卷 ID。本次授权允许读写整个系统盘。")
-                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         }
         Button("取消请求") { desktop.disconnect(silent: false) }.keyboardShortcut(.cancelAction)
     }
@@ -148,11 +146,11 @@ struct MachineEditor: View {
 
     private var submitTitle: String {
         guard target.creating else { return "保存" }
-        return image == .download ? "下载并申请创建" : "请求手机授权并创建"
+        return image == .download ? "下载并申请创建" : "申请创建"
     }
 
     private var installationNotice: some View {
-        Text("安装时手机须保持在线，默认请解锁并将授权页留在前台。只有在手机解锁时手动开启限时后台验证（最长 20 分钟），锁屏后才能继续已批准的安装，锁屏期间不能续时。验证到期、断连或未开启时锁屏，安装会中止，需重新申请并从头安装。")
+        Text("安装时请保持手机在线。锁屏前先开启后台验证（最长 3 小时）。验证中断需重新安装。")
             .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -195,14 +193,15 @@ struct MachineEditor: View {
                         .monospacedDigit().foregroundStyle(.secondary)
                     Button("取消下载") { desktop.editorSubmission?.cancel() }.keyboardShortcut(.cancelAction)
                 case .approving(let code, let label):
-                    Text("请在 Android 上批准创建工作区").font(.title2.bold())
+                    Text("等待手机批准创建工作区").font(.title2.bold())
                     Text(draft.name).lineLimit(1)
-                    Text("新建卷 ID \(label)").monospaced()
+                    PhoneDiskInfo(format: .newVolumeDefault, volumeLabel: label)
                     installationNotice
                     PhoneDiskApproval(desktop: desktop, code: code)
                 case .installing(let progress):
                     Text("正在安装 macOS").font(.title2.bold())
                     Text(draft.name).lineLimit(1)
+                    desktop.verificationStatus
                     ProgressView(value: progress).accessibilityLabel("安装进度")
                     Text("\(Int(progress * 100))%").monospacedDigit().foregroundStyle(.secondary)
                     installationNotice
@@ -222,13 +221,13 @@ struct MachineEditor: View {
                     } footer: {
                         if target.creating {
                             if target.retry != nil {
-                                Text("已填入上次的设置。本次将新建卷并从头安装，需在手机上重新核对并批准。")
+                                Text("已沿用上次设置。新系统盘需重新批准并安装。")
                                     .foregroundStyle(.primary)
                             }
                             if image == .download {
-                                Text("将下载并缓存适用于本机的 macOS 镜像（数十 GB），以后新建时可复用。")
+                                Text("将下载并保留 macOS 镜像，约数十 GB。")
                             }
-                            Text("4 核 · 8 GiB 内存 · 64 GiB 系统盘。安装完成后再设置客机登录密码。")
+                            Text("\(MachineStore.guestCPUCount) 核 · \(MachineStore.guestMemoryGiB) GiB 内存 · 64 GiB 系统盘")
                         }
                     }
                     Section {
@@ -241,34 +240,36 @@ struct MachineEditor: View {
                             }
                         }
                         .pickerStyle(.radioGroup)
+                        .disabled(target.record?.hasSavedSnapshot == true)
                     } footer: {
                         FreezePolicyNotice(policy: draft.effectiveFreezePolicy)
                     }
                     Section {
                         Picker("网络", selection: $draft.sharedNetwork) {
-                            Text("共享本机网络 (NAT)").tag(true)
-                            Text("离线（不配置网卡）").tag(false)
+                            Text("共享 Mac 网络").tag(true)
+                            Text("离线").tag(false)
                         }
+                        .disabled(target.record?.hasSavedSnapshot == true)
                         ZonePicker(selection: $draft.timeZoneID)
                         Picker("时钟格式", selection: $draft.clock) {
                             Text("跟随本机").tag(ClockStyle.system)
                             Text("12 小时制").tag(ClockStyle.twelve)
                             Text("24 小时制").tag(ClockStyle.twentyFour)
                         }
-                        LabeledContent("控制端预览") {
+                        LabeledContent("时钟预览") {
                             Text(draft.zone.identifier).foregroundStyle(.secondary)
                             WorkspaceClock(settings: draft)
                         }
-                        Picker("客机自动校时", selection: $draft.networkTime) {
+                        Picker("虚拟机自动校时", selection: $draft.networkTime) {
                             Text("保留原设置").tag(nil as Bool?)
                             Text("开启（需要网络）").tag(true as Bool?)
                             Text("关闭").tag(false as Bool?)
                         }
                     } footer: {
-                        Text("控制端使用本机当前时间。客机时间设置须在启动时附带设置工具，登录后确认应用。")
+                        Text("要同步到虚拟机，请在「启动选项」里附带时间设置工具。")
                     }
                     Section {
-                        PhoneDiskInfo(volumeID: draft.phoneVolumeID)
+                        PhoneDiskInfo(format: target.creating ? .newVolumeDefault : draft.phoneFormat, volumeLabel: draft.volumeLabel)
                         if target.creating { installationNotice }
                     }
                 }
@@ -281,8 +282,7 @@ struct MachineEditor: View {
                     } else if let issue {
                         Text(issue).font(.callout).foregroundStyle(.red).lineLimit(3).help(issue)
                     } else {
-                        Label("仅限测试数据 · 宿主机可能读取明文", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange).font(.callout)
+                        Text("仅用可丢弃的测试数据").foregroundStyle(.secondary).font(.callout)
                     }
                     Spacer()
                     Button("取消") {

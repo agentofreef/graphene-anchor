@@ -5,7 +5,8 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
-import android.net.Network
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock.elapsedRealtime
@@ -20,7 +21,8 @@ class MainActivity : Activity() {
     private companion object {
         const val SCAN_MAC = 41
         const val NOTIFICATIONS = 42
-        const val WIFI_CHANGED = "Wi-Fi 直连已断开或地址已变，请重新开启直连并核对地址"
+        const val NEARBY = 43
+        const val SCAN_CAMERA = 44
     }
 
     private lateinit var panel: ApprovalView
@@ -28,21 +30,22 @@ class MainActivity : Activity() {
     private var service: VerificationService? = null
     private val server get() = service?.server
     private var bound = false
-    private var scanningOn: Pair<Network, String>? = null
+    private var scanning = false
+    private var requestingCamera = false
     private var scanToken: String? = null
     private var resumed = false
     private val aliasWorker = Executors.newSingleThreadExecutor()
     @Volatile private var aliasEpoch = Any()
 
     private val observer: VerificationService.Observer = object : VerificationService.Observer {
-        override fun focused() = resumed && hasWindowFocus() && scanningOn == null
+        override fun focused() = resumed && hasWindowFocus() && !scanning
         override fun changed() = refresh()
         override fun disconnected() {
             cancelScan()
-            if (panel.showingLan && service?.lan == null && inForeground()) notice(WIFI_CHANGED)
             clearPanel()
             refresh()
         }
+        override fun registrationRevoked() = notice(getString(R.string.registration_revoked))
         override fun unavailable(reason: String) = notice(reason)
     }
 
@@ -66,11 +69,13 @@ class MainActivity : Activity() {
         setRecentsScreenshotEnabled(false)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setHideOverlayWindows(true)
+        runCatching { VerificationService.ensureCountdownChannel(this) }
         navigation = PhoneNavigation(this) { destination -> if (inForeground()) panel.navigate(destination) }
-        panel = ApprovalView(this, ::toggleLan, ::pair, ::scanMac,
+        panel = ApprovalView(this, { server?.selectLogin(it) }, { server?.cancelWaiting(it) == true },
+            ::retryConnection, ::manualEnrollment, ::scanMac,
             ::forget, ::lockAll, ::startBackground, { service?.stopCountdown(it) }, ::continueVerification,
-            navigation::show, ::allowNotifications, ::accessAlias, ::dismissName)
-        setContentView(navigation.attach(panel.root))
+            navigation, ::openSetup, ::accessAlias, ::dismissName)
+        setContentView(panel.root)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
             if (!navigation.close() && !panel.back()) {
                 if (server?.pairing != null) lockAll() else moveTaskToBack(true)
@@ -141,7 +146,7 @@ class MainActivity : Activity() {
     }
 
     private fun leaveForeground() {
-        if (scanningOn == null) cancelScan()
+        if (!scanning) cancelScan()
         service?.hide()
         clearPanel()
     }
@@ -152,14 +157,66 @@ class MainActivity : Activity() {
         render()
     }
 
-    private fun allowNotifications(settings: Boolean) {
-        if (!inForeground() || server?.screens()?.all { it.request == null } != true) return
-        if (!settings) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS)
-            return
+    private fun canRequestSettings(): Boolean {
+        val runtime = service ?: return false
+        return inForeground() && scanToken == null && !runtime.requiresContinue && !runtime.backgroundStarting &&
+            runtime.server?.canRequestSettings() != false
+    }
+
+    private fun openSetup(action: SetupAction) {
+        if (!canRequestSettings()) return
+        if (action == SetupAction.NEARBY || action == SetupAction.NEARBY_SETTINGS ||
+            action == SetupAction.BLUETOOTH_SETTINGS) {
+            if (service?.mode != ConnectionMode.BLUETOOTH) return
+            if (action == SetupAction.NEARBY && !VerificationService.bluetoothGranted(this)) {
+                if (runCatching { requestPermissions(VerificationService.bluetoothPermissions, NEARBY) }.isSuccess) return
+            }
         }
-        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        runCatching { startActivity(intent) }.onFailure { notice("请在系统设置中开启本应用的后台验证倒计时通知。") }
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (action == SetupAction.NOTIFICATIONS &&
+            runCatching { checkSelfPermission(permission) }.getOrNull() == PackageManager.PERMISSION_DENIED) {
+            if (!canRequestSettings()) return
+            if (runCatching { requestPermissions(arrayOf(permission), NOTIFICATIONS) }.isSuccess) return
+        }
+        val app = Uri.fromParts("package", packageName, null)
+        val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app)
+        val intents = when (action) {
+            SetupAction.NOTIFICATIONS, SetupAction.NOTIFICATION_SETTINGS -> listOf(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+                details
+            )
+            SetupAction.BACKGROUND, SetupAction.NEARBY, SetupAction.NEARBY_SETTINGS -> listOf(details)
+            SetupAction.BLUETOOTH_SETTINGS -> listOf(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            SetupAction.BATTERY -> buildList {
+                if (batteryExempt(this@MainActivity) == false) {
+                    add(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app))
+                }
+                add(details)
+                add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+        for (intent in intents) {
+            if (!canRequestSettings()) return
+            if (runCatching { startActivity(intent) }.isSuccess) return
+        }
+        notice("无法打开系统设置")
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NEARBY && service?.mode == ConnectionMode.BLUETOOTH) {
+            clearPanel()
+            refresh()
+        }
+        if (requestCode == SCAN_CAMERA && requestingCamera) {
+            requestingCamera = false
+            if (permissions.singleOrNull() != Manifest.permission.CAMERA ||
+                grantResults.singleOrNull() != PackageManager.PERMISSION_GRANTED || !cameraGranted()) {
+                cancelScan()
+                notice(getString(R.string.scan_camera_permission))
+            }
+            refresh()
+        }
     }
 
     private fun startBackground(group: SessionGroup) {
@@ -177,12 +234,16 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val runtime = service ?: return
+        if (scanning && !requestingCamera && scanToken == null && resumed && hasWindowFocus()) {
+            if (canContinueScan(runtime)) return launchScanner()
+            cancelScan()
+        }
         if (!inForeground()) {
             if (server != null || !runtime.unlocked()) leaveForeground()
             return
         }
         if (runtime.requiresContinue) {
-            panel.render(emptyList(), null, null, null, emptyMap(), backgroundExpired = true,
+            panel.render(emptyList(), null, null, emptyMap(), backgroundExpired = true,
                 revocationFailed = runtime.registry.revocationFailed())
             return
         }
@@ -194,38 +255,43 @@ class MainActivity : Activity() {
 
     private fun render() {
         val runtime = service ?: return
-        val active = runtime.server ?: return
+        val active = runtime.server
         if (!inForeground()) return leaveForeground()
         val devices = runCatching { runtime.registry.devices() }.getOrElse {
             runtime.disconnect()
             panel.locked("设备登记记录不可用，已锁定")
             return
         }
-        val snapshot = active.snapshot()
-        navigation.availability(devices.isNotEmpty(), snapshot.screens.any { it.request != null })
-        panel.render(snapshot.screens, active.pin, active.pairing, runtime.lan?.second, devices,
-            snapshot.eligible, snapshot.until, backgroundStarting = runtime.backgroundStarting,
-            backgroundProblem = runtime.backgroundProblem, nameDevice = snapshot.nameDevice)
+        val snapshot = active?.snapshot()
+        val screens = snapshot?.screens.orEmpty()
+        navigation.availability(devices.isNotEmpty(), screens.any { it.request != null })
+        panel.render(screens, active?.pin, active?.pairing, devices,
+            snapshot?.eligible, snapshot?.until, backgroundStarting = runtime.backgroundStarting,
+            backgroundProblem = runtime.backgroundProblem, nameDevice = snapshot?.nameDevice,
+            connection = runtime.connection, serverTarget = snapshot?.loginTarget)
     }
 
-    private fun toggleLan() {
+    private fun retryConnection() {
         val runtime = service ?: return
-        if (!inForeground() || server?.pairing != null || server?.screens()?.any { it.request != null } != false) return
-        val network = if (runtime.lan == null) runtime.currentLan() ?: return notice("需连接有私网 IPv4 地址的 Wi-Fi") else null
-        runtime.selectNetwork(network)
+        if (!inForeground() || scanToken != null) return
+        if (runtime.connection.status != ConnectionStatus.FAILED) return refresh()
+        if (!runtime.selectMode(runtime.mode)) return notice(getString(R.string.connection_busy))
         clearPanel()
         refresh()
     }
 
     private fun notice(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 
-    private fun pair(window: PairingWindow) {
+    private fun manualEnrollment(device: String?) {
         val runtime = service ?: return
-        if (!inForeground()) return
-        if (window.mode != PairingWindow.Mode.MANUAL && (runtime.lan == null || runtime.lan != runtime.currentLan())) {
-            window.clear()
-            return notice(WIFI_CHANGED)
+        val allowed = canRequestSettings() && runCatching {
+            runtime.connection.canEnrollManually(device, runtime.registry.devices())
+        }.getOrDefault(false)
+        if (!allowed) {
+            refresh()
+            return notice(getString(R.string.enrollment_unavailable))
         }
+        val window = PairingWindow.manual()
         runCatching { checkNotNull(runtime.server).enablePairing(window) }.onFailure {
             window.clear()
             if (elapsedRealtime() >= window.deadline) notice("登记已过期，请重新发起绑定")
@@ -234,51 +300,69 @@ class MainActivity : Activity() {
     }
 
     private fun cancelScan() {
+        val cameraOpen = scanToken != null && scanning
         ScanHandoff.discard(scanToken)
         scanToken = null
-        if (scanningOn == null) return
-        scanningOn = null
-        finishActivity(SCAN_MAC)
+        requestingCamera = false
+        scanning = false
+        if (cameraOpen) finishActivity(SCAN_MAC)
     }
+
+    private fun cameraGranted() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun canContinueScan(runtime: VerificationService) =
+        runtime.unlocked() && !runtime.requiresContinue && runtime.mode == ConnectionMode.BLUETOOTH &&
+            cameraGranted() && VerificationService.bluetoothGranted(this) &&
+            runCatching { runtime.registry.devices().isEmpty() }.getOrDefault(false)
 
     private fun scanMac() {
         val runtime = service ?: return
-        val active = runtime.server ?: return
-        if (!inForeground() || scanToken != null || active.pin == null || active.pairing != null ||
-            active.backgroundUntil != null || active.screens().any { it.request != null }) return
-        val selected = runtime.lan ?: return notice("请先开启 Wi-Fi 直连")
-        if (selected != runtime.currentLan()) {
-            runtime.selectNetwork(null)
-            clearPanel()
+        val allowed = canRequestSettings() && runCatching {
+            runtime.connection.canScan(runtime.registry.devices())
+        }.getOrDefault(false)
+        if (!allowed) {
             refresh()
-            return notice(WIFI_CHANGED)
+            return notice(getString(R.string.enrollment_unavailable))
         }
-        scanningOn = selected
+        scanning = true
         runtime.disconnect()
         clearPanel()
+        if (!cameraGranted()) {
+            requestingCamera = true
+            if (runCatching { requestPermissions(arrayOf(Manifest.permission.CAMERA), SCAN_CAMERA) }.isFailure) {
+                cancelScan()
+                refresh()
+                notice(getString(R.string.scan_camera_permission))
+            }
+            return
+        }
+        launchScanner()
+    }
+
+    private fun launchScanner() {
         try {
             val token = ScanHandoff.begin()
             scanToken = token
             startActivityForResult(Intent(this, PairingCamera::class.java).putExtra(PairingCamera.TOKEN, token), SCAN_MAC)
         } catch (_: RuntimeException) {
-            scanningOn = null
+            scanning = false
             cancelScan()
             refresh()
-            notice("无法启动相机，请重试或选择「校验码登录」")
+            notice("无法启动相机，请检查相机权限后重试")
         }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != SCAN_MAC) return
-        val selected = scanningOn
-        scanningOn = null
+        val wasScanning = scanning
+        scanning = false
         val runtime = service ?: return cancelScan()
-        if (resultCode != RESULT_OK || !runtime.unlocked() || scanToken == null ||
+        if (resultCode != RESULT_OK || !wasScanning || scanToken == null ||
             data?.getStringExtra(PairingCamera.TOKEN) != scanToken) return cancelScan()
-        if (selected == null || selected !== runtime.lan || selected != runtime.currentLan()) {
+        if (!canContinueScan(runtime)) {
             cancelScan()
-            return notice("本次扫码已失效，请检查 Wi-Fi 直连和地址后重新扫码")
+            return notice(getString(R.string.scan_changed))
         }
     }
 

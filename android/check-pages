@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/app/src"
+studio="${ANDROID_STUDIO_HOME:-/Applications/Android Studio.app/Contents}"
+if [[ -z ${JAVA_HOME:-} && -x "$studio/jbr/Contents/Home/bin/java" ]]; then
+    export JAVA_HOME="$studio/jbr/Contents/Home"
+fi
+compiler="${KOTLINC:-$(command -v kotlinc || true)}"
+compiler="${compiler:-${KOTLIN_HOME:-$studio/plugins/Kotlin/kotlinc}/bin/kotlinc}"
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+android="$sdk/platforms/android-36/android.jar"
+[[ -x "$compiler" && -r "$android" ]] || { echo '需要本地 kotlinc 和 SDK 36 的 android.jar。' >&2; exit 1; }
+out=$(mktemp -d)
+trap 'rm -r "$out"' EXIT
+"$compiler" -classpath "$android" \
+    main/java/local/grapheneanchor/phone/{ClientRegistry,DeviceAliases,PhoneIdentity,PhoneProtocol,VaultRequest,BackgroundDuration}.kt \
+    main/java/local/grapheneanchor/phone/{PairingChecks,PairingCode,VolumeStore,BlockProtocol,LocalPageProtocol,SessionVolumeProtocol}.kt \
+    main/java/local/grapheneanchor/phone/{BleTransport,GuestApproval,VolumeBackup}.kt \
+    test/java/local/grapheneanchor/phone/{PageProtocolChecks,GuestApprovalChecks,VolumeBackupChecks}.kt \
+    -include-runtime -d "$out/check.jar"
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -classpath "$out/check.jar:$android" local.grapheneanchor.phone.PageProtocolChecksKt

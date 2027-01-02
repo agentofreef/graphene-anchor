@@ -3,6 +3,7 @@ import Foundation
 import Security
 #if !LAB_INSTALLER
 import SwiftUI
+import SystemConfiguration
 #endif
 
 private func shortID(_ bytes: Data) -> String {
@@ -10,23 +11,27 @@ private func shortID(_ bytes: Data) -> String {
 }
 
 extension PhonePin {
-
     init(stored data: Data) throws {
         if data.count == Self.size {
             try self.init(data)
             return
         }
         let payload = data.dropFirst(32)
-        guard payload.count == 1 + 4 + Self.size, payload.first == 1,
+        guard payload.count == 1 + 4 + Self.size, payload.first == 1 || payload.first == 2,
               data.prefix(32) == Data(SHA256.hash(data: payload)) else { throw PhoneError.pairing }
-        let address = payload.dropFirst().prefix(4).map(String.init).joined(separator: ".")
-        try self.init(Data(payload.suffix(Self.size)), address: address)
+        // Validate the old field without turning it into a route. Both versions
+        // identify a real phone and need a fresh BLE connection.
+        let legacy = Array(payload.dropFirst().prefix(4))
+        guard legacy[0] == 10 || (legacy[0] == 172 && (16...31).contains(legacy[1])) ||
+              (legacy[0] == 192 && legacy[1] == 168) || (payload.first == 2 && legacy.allSatisfy({ $0 == 0 })) else {
+            throw PhoneError.pairing
+        }
+        try self.init(bluetooth: Data(payload.suffix(Self.size)))
     }
 
     var stored: Data {
         if isSimulator { return material }
-        guard case .ipv4(let ipv4) = host else { preconditionFailure() }
-        let payload = Data([1]) + ipv4.rawValue + material
+        let payload = Data([2, 0, 0, 0, 0]) + material
         return Data(SHA256.hash(data: payload)) + payload
     }
 
@@ -37,7 +42,7 @@ extension PhonePin {
     }
 
     fileprivate var description: String {
-        "\(isSimulator ? "模拟器" : "Android") · \(address) · 资料 ID \(shortID(material))"
+        "\(isSimulator ? "模拟器回环" : "Android · 蓝牙") · 资料 ID \(shortID(material))"
     }
 }
 
@@ -48,6 +53,10 @@ final class MacIdentity {
     let publicKey: Data
     let ephemeral: Bool
     var label: String { shortID(publicKey) }
+    var groupedLabel: String {
+        let id = label
+        return stride(from: 0, to: id.count, by: 4).map { String(id.dropFirst($0).prefix(4)) }.joined(separator: " ")
+    }
 
     private init(publicKey: Data, ephemeral: Bool, signer: @escaping (Data) throws -> Data) {
         self.publicKey = publicKey
@@ -102,11 +111,6 @@ final class MacIdentity {
 }
 
 enum PhonePairing {
-    fileprivate static func bind(_ pin: PhonePin, replacing previous: Data?, store: MachineStore) throws {
-        _ = try MacIdentity.load(pin: pin)
-        try store.updatePhonePin(pin, replacing: previous)
-    }
-
     static func handleCommand(_ arguments: [String], store: MachineStore) throws -> Bool {
         switch arguments.first {
         case "phone-status":
@@ -115,14 +119,13 @@ enum PhonePairing {
             print(pin.map { "已保存 \($0.description)（未在线验证登记）" } ?? "未绑定 Android 手机。")
             let identity = try MacIdentity.load(simulator: pin?.isSimulator == true)
             print("Mac 签名 ID：\(identity.label)（\(identity.ephemeral ? "模拟器临时身份" : "安全隔区")）")
-        case "phone-bind":
-            throw LabError("请打开 Mac 客户端，用安全机扫码或使用一次性校验码登录。")
-        case "phone-address":
-            guard arguments.count == 2 else { throw LabError("用法：phone-address <私网 IPv4>") }
-            let previous = try store.phonePin()
-            let pin = try PhonePin(previous.material, address: arguments[1])
-            try bind(pin, replacing: previous.stored, store: store)
-            print("已更新地址：\(pin.description)")
+        case "phone-bind", "phone-address":
+            throw LabError("此命令已停用。请在 Mac 客户端通过蓝牙扫码绑定或解锁。")
+        case "enroll", "phone-check", "probe":
+            guard try store.phonePin().isSimulator else {
+                throw LabError("此命令仅限回环模拟器。真机请在 Mac 客户端通过蓝牙解锁。")
+            }
+            return false
         case "phone-forget":
             guard arguments == ["phone-forget", "--confirm"] else { throw LabError("确认忘记手机：phone-forget --confirm") }
             try store.updatePhonePin(nil, replacing: store.phonePinData())
@@ -140,25 +143,17 @@ struct PhonePairingView: View {
     @ObservedObject var desktop: Desktop
     let store: MachineStore
 
-    private enum Page { case loading, unavailable, start, reset, manual }
+    private enum Page { case loading, unavailable, start, reset }
 
     @MainActor
     private struct Attempt {
-        let id = UUID()
         let epoch: UUID
-        let local: String
-        let mac: String?
-        let wifi: String?
-        let receiver = PairingReceiver()
-        let browser = PairingCodeBrowser()
-        var deadline = ContinuousClock.now + .seconds(60)
-        var ticket: PairingTicket?
+        let ticket: PairingTicket
+        let name: String
         var image: NSImage?
-        var challenge: PairingCodeChallenge?
 
-        func valid(on network: PairingNetworkInfo) -> Bool {
-            NSApp.isActive && local == network.address && mac == network.mac && (wifi == nil || wifi == network.wifi) &&
-                .now < deadline && PhonePower.shared.accepts(epoch)
+        var valid: Bool {
+            NSApp.isActive && .now < ticket.deadline && PhonePower.shared.accepts(epoch)
         }
     }
 
@@ -169,21 +164,20 @@ struct PhonePairingView: View {
     @State private var saved: Data?
     @State private var pin: PhonePin?
     @State private var identity: MacIdentity?
-    @State private var address = ""
-    @StateObject private var network = PairingNetworkInfo()
     @State private var attempt: Attempt?
-    @State private var waitingForNetwork = false
-    @State private var digits = ""
-    @FocusState private var enteringCode: Bool
+    @State private var pendingRadio: UUID?
+    @State private var waitingForActivation = false
     @State private var confirming = false
     @State private var registered = false
     @State private var issue: String?
-    private var showingInvitation: Bool { (page == .start || page == .manual) && saved == nil && request == nil }
+    private var showingInvitation: Bool { page == .start && saved == nil && request == nil }
 
     var body: some View {
         GeometryReader { bounds in
             ScrollView {
                 VStack(spacing: 16) {
+                    AnchorIcon(size: showingInvitation ? 52 : 88)
+                    Text("GrapheneAnchor").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     content
                     if let problem = issue ?? (page == .start && request == nil ? desktop.bindingIssue : nil) {
                         Label(problem, systemImage: "exclamationmark.triangle")
@@ -191,48 +185,46 @@ struct PhonePairingView: View {
                     }
                     VStack(spacing: 6) {
                         if pin?.isSimulator != true {
-                            Text("验证后会向安全机发送本机网络、硬件（含序列号）、系统和启动安全信息。")
+                            Text("验证后会向安全机发送本机硬件（含序列号）、系统和启动安全信息。")
                         } else if identity?.ephemeral == true {
                             Text("模拟器临时身份，退出后失效。")
                         }
-                        Text("P0 开发版 · 仅用可丢弃的测试数据")
+                        Text("仅用可丢弃的测试数据")
                     }
                     .font(.caption).foregroundStyle(.secondary).padding(.top, 6)
                 }
-                .multilineTextAlignment(.center).textFieldStyle(.roundedBorder)
-                .frame(maxWidth: showingInvitation ? 688 : 396).padding(.horizontal, 24).padding(.vertical, 20)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 396).padding(.horizontal, 24).padding(.vertical, 20)
                 .frame(maxWidth: .infinity, minHeight: bounds.size.height)
             }
         }
         .frame(minWidth: 560, minHeight: 440)
         .onAppear(perform: refresh)
-        .onDisappear { cancel(); network.stop() }
+        .onDisappear(perform: cancel)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("GrapheneAnchor.lock"))) { _ in
             reload(inviting: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
-            guard attempt != nil || request != nil else { return }
+            if pendingRadio != nil && PhoneBluetooth.shared.isRequestingPermission { return }
+            guard pendingRadio != nil || request != nil else { return }
             cancel()
             issue = "Mac 已离开前台，本次配对已停止。请重新发起。"
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            networkChanged()
+            if waitingForActivation { startAttempt() }
         }
-        .onChange(of: network.address) { networkChanged() }
-        .onChange(of: network.mac) { networkChanged() }
-        .onChange(of: network.wifi) { networkChanged() }
         .onChange(of: desktop.canPair) {
-            if !desktop.canPair && attempt != nil { cancel() }
+            if !desktop.canPair { cancel() }
         }
-        .task(id: attempt?.deadline) {
-            guard let deadline = attempt?.deadline else { return }
+        .task(id: attempt?.ticket.deadline) {
+            guard let deadline = attempt?.ticket.deadline else { return }
             try? await ContinuousClock().sleep(until: deadline)
-            guard !Task.isCancelled, attempt?.deadline == deadline else { return }
+            guard !Task.isCancelled, attempt?.ticket.deadline == deadline else { return }
             if request != nil {
                 interruptEnrollment("绑定已过期。")
             } else {
                 stopAttempt()
-                issue = page == .manual ? "校验码已过期，请在手机上重新生成。" : "二维码已过期，请刷新后重新扫描。"
+                issue = "二维码已过期，请刷新后重新扫描。"
             }
         }
         .alert("重置这台 Mac 的安全机绑定？", isPresented: $confirming, presenting: saved) { previous in
@@ -251,11 +243,15 @@ struct PhonePairingView: View {
 
     @ViewBuilder private var content: some View {
         if desktop.verifyingBinding {
-            ProgressView("正在验证安全机和 Mac 身份…")
-        } else if desktop.installation != nil {
+            ProgressView(pin?.isBluetooth == true ? "正在通过蓝牙验证原安全机…" : "正在验证模拟器和 Mac 身份…")
+            Button("取消", action: desktop.cancelBindingVerification).keyboardShortcut(.cancelAction)
+        } else if desktop.installation != nil || desktop.backupInProgress {
             ProgressView("授权已中止，正在清理…")
         } else if request != nil {
             approval
+        } else if pendingRadio != nil && page == .reset {
+            ProgressView("正在通过蓝牙查找原安全机…")
+            Button("取消", action: cancel).keyboardShortcut(.cancelAction)
         } else {
             switch page {
             case .loading: ProgressView("正在读取安全机资料…")
@@ -265,7 +261,6 @@ struct PhonePairingView: View {
             case .start:
                 if saved != nil { login } else { registration }
             case .reset: reset
-            case .manual: registration
             }
             if page == .reset {
                 Button("返回") { reload(inviting: false) }.keyboardShortcut(.cancelAction)
@@ -286,44 +281,26 @@ struct PhonePairingView: View {
             .buttonStyle(.borderedProminent).controlSize(.large).disabled(!desktop.canPair)
     }
 
-    private var addressField: some View {
-        DisclosureGroup("原安全机地址已更改？") {
-            TextField("原安全机的私网 IPv4", text: $address)
-            Text("只验证原安全机，不更换绑定。").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func phoneDetails(_ device: PhonePin, editable: Bool = false) -> some View {
-        VStack(spacing: 8) {
-            if editable && !device.isSimulator {
-                addressField
-            } else {
-                LabeledContent(device.isSimulator ? "模拟器" : "安全机地址", value: device.address)
-            }
-            LabeledContent("安全机资料 ID", value: shortID(device.material))
-        }
-        .monospacedDigit().textSelection(.enabled)
-    }
-
     @ViewBuilder private var login: some View {
-        heading("工作区已锁定", symbol: "lock.fill")
-        if let pin {
+        Label("应用已锁定", systemImage: "lock.fill").font(.headline).foregroundStyle(.secondary)
+        if let pin, let saved {
             if registered {
-                Label("登记成功，请解锁", systemImage: "checkmark.circle")
-            } else {
-                Text(pin.isSimulator ? "请打开已配对的 Android 模拟器。" : "请解锁原安全机，打开 GrapheneAnchor 并开启 Wi-Fi 直连。")
-                    .foregroundStyle(.secondary)
+                Label("登记成功", systemImage: "checkmark.circle")
             }
-            let name = pin.isSimulator ? "Android 模拟器" : "Android 安全机"
-            Label("\(name) · \(shortID(pin.material))", systemImage: "iphone")
-                .font(.callout.monospacedDigit()).textSelection(.enabled)
-            if desktop.bindingIssue != nil && !pin.isSimulator {
-                addressField
+            if let identity {
+                Label("Mac ID  \(identity.groupedLabel)", systemImage: "laptopcomputer")
+                    .font(.system(.body, design: .monospaced)).textSelection(.enabled)
             }
-            primary("解锁") { connectOriginal(pin) }.keyboardShortcut(.defaultAction)
-                .disabled(identity == nil)
-            Text("仅进入工作区列表。打开工作区仍需手机批准。")
-                .font(.callout).foregroundStyle(.secondary)
+            Text(pin.isSimulator ? "请打开已配对的 Android 模拟器。" :
+                    "在手机上核对 Mac ID，点「重新登录这台 Mac」，然后在这里点「解锁应用」。")
+                .foregroundStyle(.secondary)
+            primary("解锁应用") {
+                guard page == .start, desktop.canPair, identity != nil, request == nil else { return }
+                issue = nil
+                // Keep the exact old bytes for the compare-and-replace after verification.
+                desktop.verifyBinding(using: pin, replacing: saved)
+            }
+            .keyboardShortcut(.defaultAction).disabled(identity == nil)
         }
         Button("重置并重新登记…") { issue = nil; page = .reset }
             .buttonStyle(.link).disabled(!desktop.canPair)
@@ -332,16 +309,17 @@ struct PhonePairingView: View {
     @ViewBuilder private var reset: some View {
         heading("重新登记安全机", symbol: "lock.iphone")
         if let pin, let identity {
-            Text(pin.isSimulator ? "请在模拟器的「连接设置」中选择「手动登记（含模拟器）」。" : "请在原手机的「连接设置」中开启 Wi-Fi 直连，再选「手动登记（含模拟器）」。")
-                .foregroundStyle(.secondary)
-            phoneDetails(pin, editable: true)
+            LabeledContent("安全机资料 ID", value: shortID(pin.material)).monospacedDigit().textSelection(.enabled)
             LabeledContent("Mac 签名 ID", value: identity.label).monospacedDigit().textSelection(.enabled)
-            primary("请求重新登记") { connectOriginal(pin) }
+            Text(pin.isSimulator ? "请在模拟器中开启手动登记。" :
+                    "在手机上打开「查看 Mac 详情」，点「重新登记原 Mac」。")
+                .foregroundStyle(.secondary)
+            primary("请求重新登记") { reenroll(pin) }
             Divider()
         }
         Text("一台 Mac 只能绑定一部安全机。更换后，原工作区仍需原手机才能打开。")
             .font(.callout).foregroundStyle(.secondary)
-        Button("重置绑定并更换安全机…", role: .destructive) { confirming = true }
+        Button("重置绑定并重新扫码…", role: .destructive) { confirming = true }
             .disabled(!desktop.canPair)
     }
 
@@ -349,103 +327,34 @@ struct PhonePairingView: View {
         if identity == nil {
             Button("重新读取", action: refresh)
         } else {
-            HStack(spacing: 24) {
-                VStack(spacing: 12) {
-                    if page == .manual { manualLogin } else { scanLogin }
-                }
-                .frame(width: 244)
-                Divider()
-                localDetails
-            }
-        }
-    }
-
-    private var scanLogin: some View {
-        Group {
-            Text("用安全机扫码登录").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            if let image = attempt?.image {
+            Text("用安全机扫码绑定").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            if let attempt, let image = attempt.image {
                 Image(nsImage: image).interpolation(.none)
-                    .accessibilityLabel("本次 Mac 绑定二维码").privacySensitive()
-                Text("等待安全机扫描…").foregroundStyle(.secondary)
-            } else if attempt != nil {
-                ProgressView("正在生成二维码…").frame(height: 220)
+                    .accessibilityLabel("本次 Mac 蓝牙绑定二维码").privacySensitive()
+                Label(attempt.name, systemImage: "desktopcomputer").textSelection(.enabled)
+                Text("允许两端使用蓝牙，等待安全机扫码。请勿分享二维码。")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "qrcode").font(.system(size: 40)).accessibilityHidden(true)
-                    Text(network.address == nil ? "请连接同一局域网" : "请刷新二维码").foregroundStyle(.secondary)
-                }.frame(height: 220)
+                Image(systemName: "qrcode").font(.system(size: 40)).frame(height: 220).accessibilityHidden(true)
             }
             HStack(spacing: 12) {
                 countdown
-                Button("刷新二维码") { startAttempt(manual: false) }.buttonStyle(.link)
+                Button("刷新二维码", action: startAttempt).buttonStyle(.link).disabled(!desktop.canPair)
             }
-            Button("使用校验码登录") { startAttempt(manual: true) }.buttonStyle(.link)
-        }
-    }
-
-    @ViewBuilder private var manualLogin: some View {
-        Text("校验码登录").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-        Text("在手机「绑定 Mac」中选择校验码登录，保持手机解锁。")
-            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        if attempt?.challenge != nil {
-            SecureField("手机上的 8 位数字", text: $digits)
-                .font(.title3.monospacedDigit()).controlSize(.large)
-                .focused($enteringCode).onAppear { enteringCode = true }
-                .onSubmit(submitCode)
-            primary("验证并请求登录", action: submitCode)
-        } else if attempt != nil {
-            ProgressView("正在查找安全机…").padding(.vertical, 16)
-        } else {
-            Button("重新查找") { startAttempt(manual: true) }
-        }
-        countdown
-        Button("返回扫码登录") { startAttempt(manual: false) }.buttonStyle(.link).keyboardShortcut(.cancelAction)
-    }
-
-    private var localDetails: some View {
-        VStack(alignment: .leading, spacing: 19) {
-            Label("这台 Mac", systemImage: "desktopcomputer").font(.headline)
-            detail("本机名称", network.name)
-            detail("MAC 地址", network.mac ?? "不可用")
-                .help("系统未提供当前链路地址时显示网卡硬件地址，可能不同于 Wi-Fi 私有地址。")
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Wi-Fi 名称").foregroundStyle(.secondary)
-                if network.canRequestWiFiAccess {
-                    Button("允许显示 Wi-Fi 名称", action: network.requestWiFiAccess)
-                        .buttonStyle(.link).help("仅用于显示网络名称，拒绝不影响配对。")
-                } else {
-                    Text(network.wifi ?? (network.wireless ? "不可用" : "未连接")).textSelection(.enabled)
-                }
-            }
-            detail("本机 IP", network.address ?? "未取得局域网地址")
-            Text("两端请连接同一可信局域网。请勿分享二维码或校验码。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: 260, alignment: .leading)
-        .multilineTextAlignment(.leading)
-    }
-
-    private func detail(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).foregroundStyle(.secondary)
-            Text(value).font(.body.weight(.medium)).monospacedDigit().textSelection(.enabled)
-                .lineLimit(2).truncationMode(.middle).help(value)
         }
     }
 
     @ViewBuilder private var countdown: some View {
-        if let deadline = attempt?.deadline {
+        if let ticket = attempt?.ticket {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let remaining = ContinuousClock.now.duration(to: deadline).components
-                let seconds = max(0, remaining.seconds + (remaining.attoseconds > 0 ? 1 : 0))
-                Text("剩余 \(seconds) 秒").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                Text("剩余 \(ticket.remainingSeconds()) 秒").font(.callout).monospacedDigit().foregroundStyle(.secondary)
             }
         }
     }
 
     @ViewBuilder private var approval: some View {
         if attempt != nil {
-            Label(page == .manual ? "校验码已匹配" : "已扫描", systemImage: "checkmark.circle.fill")
+            Label("已扫描", systemImage: "checkmark.circle.fill")
                 .font(.title.bold()).foregroundStyle(.tint)
         }
         if let code {
@@ -462,19 +371,6 @@ struct PhonePairingView: View {
         Button("取消请求") { interruptEnrollment("已停止本次请求。") }.keyboardShortcut(.cancelAction)
     }
 
-    private func connectOriginal(_ current: PhonePin) {
-        guard page == .start || page == .reset, let saved, saved == current.stored else { return }
-        do {
-            let candidate = try current.isSimulator ? current : PhonePin(current.material, address: address)
-            issue = nil
-            if page == .reset {
-                enroll(candidate)
-            } else {
-                desktop.verifyBinding(using: candidate, replacing: saved)
-            }
-        } catch { issue = error.localizedDescription }
-    }
-
     private func refresh() {
         reload(inviting: true)
     }
@@ -485,7 +381,6 @@ struct PhonePairingView: View {
         saved = nil
         pin = nil
         identity = nil
-        address = ""
         page = .loading
         registered = false
         issue = nil
@@ -493,120 +388,90 @@ struct PhonePairingView: View {
             saved = try store.phonePinData()
             page = .start
             if let saved {
-                network.stop()
                 guard let original = try? PhonePin(stored: saved) else {
                     throw LabError("本机保存的安全机资料无效。请核对后重置绑定，重新登记原安全机。")
                 }
                 pin = original
             }
-            address = pin?.address ?? ""
             identity = try MacIdentity.load(simulator: pin?.isSimulator == true)
-            if saved == nil {
-                network.start()
-                if inviting { startAttempt(manual: false) }
-            }
+            if saved == nil && inviting { startAttempt() }
         } catch {
             if page == .loading { page = .unavailable }
             issue = error.localizedDescription
         }
     }
 
-    private func networkChanged() {
-        if let attempt, !attempt.valid(on: network) {
-            cancel()
-            issue = "网络或主机状态已变化，请重新配对。"
-        } else if waitingForNetwork, network.address != nil {
-            startAttempt(manual: page == .manual)
-        }
-    }
-
-    private func startAttempt(manual: Bool) {
+    private func startAttempt() {
         guard showingInvitation, desktop.canPair, let identity else { return }
         stopAttempt()
-        page = manual ? .manual : .start
         issue = nil
-        guard NSApp.isActive, let local = network.address else {
-            waitingForNetwork = true
-            return
-        }
+        guard NSApp.isActive else { waitingForActivation = true; return }
         do {
             guard try store.phonePinData() == nil else { return refresh() }
             guard let epoch = PhonePower.shared.currentEpoch else { throw PhoneError.order }
-            let session = Attempt(epoch: epoch, local: local, mac: network.mac, wifi: network.wifi)
-            let id = session.id
-            let deadline = session.deadline
-            attempt = session
-            if manual {
-                session.browser.start(localAddress: local) { result in
-                    guard attempt?.id == id else { return }
-                    do {
-                        let challenge = try result.get()
-                        guard attempt?.valid(on: network) == true, desktop.canPair else { throw PhoneError.order }
-                        attempt?.ticket = challenge.ticket
-                        attempt?.deadline = min(deadline, challenge.ticket.deadline)
-                        attempt?.challenge = challenge
-                    } catch {
-                        stopAttempt()
-                        issue = "未能连接到唯一的安全机。请检查本地网络权限，并在同一 Wi-Fi 下重新选择「校验码登录」。"
-                    }
-                }
-            } else {
-                let ticket = try PairingTicket()
-                attempt?.ticket = ticket
-                try session.receiver.start(address: local, name: network.name, ticket: ticket, identity: identity,
-                                           ready: { invitation in
-                    guard attempt?.id == id else { return }
-                    guard attempt?.valid(on: network) == true, let image = invitation.image() else {
-                        stopAttempt()
-                        issue = "无法生成二维码，请刷新。"
-                        return
-                    }
-                    attempt?.image = image
-                }, completion: { result in
-                    guard attempt?.id == id else { return }
-                    switch result {
-                    case .success(let candidate): enroll(candidate)
-                    case .failure(let error):
-                        stopAttempt()
-                        issue = error.localizedDescription
-                    }
-                })
-            }
+            let ticket = try PairingTicket()
+            let name = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac"
+            let invitation = try PairingInvitation(bluetooth: ticket, identity: identity, name: name)
+            guard let image = invitation.image() else { throw PhoneError.pairing }
+            attempt = Attempt(epoch: epoch, ticket: ticket, name: invitation.displayName, image: image)
+            prepareBluetooth(original: nil, invitation: invitation, epoch: epoch)
         } catch {
             stopAttempt()
             issue = error.localizedDescription
         }
     }
 
-    private func submitCode() {
-        guard page == .manual, let challenge = attempt?.challenge, request == nil else { return }
-        guard digits.utf8.count == 8, digits.utf8.allSatisfy({ (48...57).contains($0) }) else {
-            issue = "请输入手机上的 8 位数字。"
-            enteringCode = true
-            return
-        }
+    private func reenroll(_ original: PhonePin) {
+        guard page == .reset, desktop.canPair, request == nil, pendingRadio == nil else { return }
+        issue = nil
         do {
-            let candidate = try challenge.consume(digits)
-            enroll(candidate)
-        } catch {
-            stopAttempt()
-            issue = "校验码不匹配或已过期。请在手机取消本次绑定，再重新生成。"
-        }
+            guard NSApp.isActive, let epoch = PhonePower.shared.currentEpoch,
+                  let saved, try store.phonePinData() == saved else { throw PhoneError.order }
+            try original.requireSameDevice(as: PhonePin(stored: saved))
+            if original.isSimulator {
+                enroll(original, epoch: epoch)
+            } else {
+                prepareBluetooth(original: original, invitation: nil, epoch: epoch)
+            }
+        } catch { issue = error.localizedDescription }
     }
 
-    private func stopListening() {
-        attempt?.receiver.cancel()
-        attempt?.browser.cancel()
-        attempt?.image = nil
-        attempt?.challenge = nil
-        digits = ""
-        enteringCode = false
-        waitingForNetwork = false
+    private func prepareBluetooth(original: PhonePin?, invitation: PairingInvitation?, epoch: UUID) {
+        let radio = PhoneBluetooth.shared
+        let id = UUID()
+        pendingRadio = id
+        radio.stop()
+        radio.onDisconnect = {
+            guard pendingRadio == id else { return }
+            interruptEnrollment(radio.disconnectReason ?? "蓝牙连接已中断。")
+        }
+        radio.prepare(material: original?.material, ticket: invitation?.ticket.bytes) { result in
+            guard pendingRadio == id else { return }
+            do {
+                let peer = try result.get()
+                guard NSApp.isActive, desktop.canPair, PhonePower.shared.accepts(epoch) else { throw PhoneError.order }
+                let ports = try BluetoothPorts(control: peer.controlPort, data: peer.dataPort)
+                if let original, page == .reset, peer.receipt == nil {
+                    enroll(try PhonePin(bluetooth: original.material, ports: ports), epoch: epoch)
+                } else {
+                    guard let invitation, let receipt = peer.receipt, let attempt,
+                          attempt.ticket == invitation.ticket, attempt.valid else { throw PhoneError.pairing }
+                    enroll(try invitation.consumeBluetooth(receipt, ports: ports), epoch: epoch)
+                }
+            } catch {
+                stopAttempt()
+                issue = error.localizedDescription
+            }
+        }
     }
 
     private func stopAttempt() {
-        stopListening()
+        waitingForActivation = false
         attempt = nil
+        guard pendingRadio != nil else { return }
+        pendingRadio = nil
+        PhoneBluetooth.shared.onDisconnect = nil
+        PhoneBluetooth.shared.stop()
     }
 
     private func interruptEnrollment(_ reason: String) {
@@ -615,9 +480,10 @@ struct PhonePairingView: View {
         issue = "\(reason)如已在手机确认，请在「已绑定设备」核实。断开连接不会撤销登记。"
     }
 
-    private func enroll(_ candidate: PhonePin) {
+    private func enroll(_ candidate: PhonePin, epoch: UUID) {
         do {
-            guard NSApp.isActive, desktop.canPair, request == nil else { throw PhoneError.pairing }
+            guard NSApp.isActive, desktop.canPair, request == nil, PhonePower.shared.accepts(epoch),
+                  candidate.isSimulator || candidate.bluetoothPorts != nil else { throw PhoneError.pairing }
             guard try store.phonePinData() == saved else { return reload(inviting: false) }
             let workspace: Data
             if let saved {
@@ -625,16 +491,15 @@ struct PhonePairingView: View {
                 try candidate.requireSameDevice(as: PhonePin(stored: saved))
                 workspace = PhoneProof.manualEnrollment
             } else {
-                guard showingInvitation, let attempt, attempt.valid(on: network),
-                      let ticket = attempt.ticket, !candidate.isSimulator else { throw PhoneError.order }
-                workspace = ticket.bytes
-                stopListening()
+                guard showingInvitation, let attempt, attempt.valid, candidate.isBluetooth else { throw PhoneError.order }
+                workspace = attempt.ticket.bytes
+                self.attempt?.image = nil
             }
             let token = UUID()
             request = token
             code = nil
             issue = nil
-            phone.connect(pin: candidate, workspace: workspace, permission: .pair, requiring: attempt?.epoch,
+            phone.connect(pin: candidate, workspace: workspace, permission: .pair, requiring: epoch,
                           prompt: { value in
                 guard request == token else { return }
                 code = value
@@ -646,19 +511,31 @@ struct PhonePairingView: View {
                     defer { phone.queue.sync { phone.reset() } }
                     guard NSApp.isActive, desktop.canPair, phone.queue.sync(execute: { phone.isValid }) else { throw PhoneError.order }
                     if firstLogin {
-                        guard let attempt, attempt.valid(on: network), attempt.ticket?.bytes == workspace else {
+                        guard let attempt, attempt.valid, attempt.ticket.bytes == workspace else {
                             throw PhoneError.order
                         }
                     }
-                    if candidate.stored != saved { try PhonePairing.bind(candidate, replacing: saved, store: store) }
+                    if candidate.stored != saved {
+                        _ = try MacIdentity.load(pin: candidate)
+                        try store.updatePhonePin(candidate, replacing: saved)
+                    }
                     guard try store.phonePinData() == candidate.stored else { throw PhoneError.pairing }
                 } catch {
                     reload(inviting: false)
                     issue = "\(error.localizedDescription) 请在手机「已绑定设备」核实登记状态。"
                     return
                 }
+                // The new presence request owns the same physical radio link.
+                // Its own TLS challenge still has to succeed before unlocking.
+                if firstLogin {
+                    pendingRadio = nil
+                    PhoneBluetooth.shared.onDisconnect = nil
+                }
                 reload(inviting: false)
-                guard saved == candidate.stored, pin != nil else { return }
+                guard saved == candidate.stored, pin != nil, identity != nil else {
+                    if firstLogin { PhoneBluetooth.shared.stop() }
+                    return
+                }
                 if firstLogin {
                     desktop.verifyBinding(using: candidate, replacing: candidate.stored)
                 } else {

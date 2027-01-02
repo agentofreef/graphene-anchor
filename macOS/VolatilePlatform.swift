@@ -28,6 +28,8 @@ final class VolatilePlatform {
 
     private let volume: PlatformRAMDirectory
     private let lock = NSLock()
+    private var reservedForSnapshot = false
+    private static let restoredAuxiliary = "RestoredAuxiliary"
     var folder: URL { volume.folder }
     private var directory: Int32 { volume.descriptor }
 
@@ -157,12 +159,50 @@ final class VolatilePlatform {
         return (file, Int(attributes.st_size))
     }
 
+    // The last encrypted page of the non-guest area is available only if
+    // neither the existing nor a later firmware image overlaps it.
+    func reserveSnapshotPage() throws {
+        try lock.withLock {
+            try volume.verify()
+            let sizes = try Self.names.map { name -> Int in
+                let entry = try input(name)
+                defer { try? entry.file.close() }
+                return entry.size
+            }
+            _ = try Self.header(for: sizes)
+            guard sizes.reduce(0, +) <= Self.capacity - Self.headerSize - PhoneSnapshotKey.pageSize else {
+                throw Self.invalid
+            }
+            reservedForSnapshot = true
+        }
+    }
+
+    func withSnapshotAuxiliary(restoring: Bool, _ body: (URL) throws -> Void) throws {
+        try lock.withLock {
+            try volume.verify()
+            guard reservedForSnapshot else { throw Self.invalid }
+            let name = restoring ? Self.restoredAuxiliary : Self.names[0]
+            try body(folder.appending(path: name))
+            try volume.verify()
+            if restoring {
+                let source = try input(name)
+                defer { try? source.file.close() }
+                guard source.size > 0, source.size <= Self.capacity - Self.headerSize - PhoneSnapshotKey.pageSize,
+                      renameat(directory, name, directory, Self.names[0]) == 0 else { throw Self.invalid }
+            }
+        }
+    }
+
     func persist(to storage: BlockStorage) throws {
         try lock.withLock {
             try volume.verify()
             let inputs = try Self.names.map(input)
             defer { for entry in inputs { try? entry.file.close() } }
             var header = try Self.header(for: inputs.map(\.size))
+            if reservedForSnapshot {
+                guard inputs.reduce(0, { $0 + $1.size }) <= Self.capacity - Self.headerSize - PhoneSnapshotKey.pageSize
+                else { throw Self.invalid }
+            }
             defer { header.wipeBlock() }
             var digest = SHA256()
             digest.update(data: header)
@@ -190,12 +230,13 @@ final class VolatilePlatform {
     }
 
     func close() throws {
-        try lock.withLock { try volume.close(removing: Self.names + [Self.socketName]) }
+        try lock.withLock { try volume.close(removing: Self.names + [Self.socketName, Self.restoredAuxiliary]) }
     }
 }
 
 final class PlatformRAMDirectory {
     private let disk: PlatformRAMDisk
+    private let disposableShare: Bool
     private let lifetime = Pipe()
     private let watcher = Process()
     private let cleanupLock = NSLock()
@@ -204,9 +245,18 @@ final class PlatformRAMDirectory {
     let folder: URL
     var deviceID: dev_t { disk.deviceID }
 
-    init(snapshotCapacity: UInt64? = nil) throws {
-        disk = try PlatformRAMDisk.attach(snapshotCapacity: snapshotCapacity)
-        let name = snapshotCapacity == nil ? "Platform" : "Snapshot"
+    convenience init(snapshotCapacity: UInt64? = nil) throws {
+        try self.init(capacity: snapshotCapacity, disposableShare: false)
+    }
+
+    convenience init(shareCapacity: UInt64) throws {
+        try self.init(capacity: shareCapacity, disposableShare: true)
+    }
+
+    private init(capacity: UInt64?, disposableShare: Bool) throws {
+        self.disposableShare = disposableShare
+        disk = try PlatformRAMDisk.attach(snapshotCapacity: capacity)
+        let name = disposableShare ? "ReadOnlyShare" : (capacity == nil ? "Platform" : "Snapshot")
         folder = disk.mountPoint.appending(path: name, directoryHint: .isDirectory)
         do {
             try disk.watch(watcher, lifetime: lifetime)
@@ -252,7 +302,7 @@ final class PlatformRAMDirectory {
                 Darwin.close(descriptor)
                 descriptor = -1
             }
-            try disk.detach()
+            try disk.detach(disposableShare: disposableShare)
             detached = true
             try? lifetime.fileHandleForWriting.close()
         }
@@ -347,7 +397,7 @@ private struct PlatformRAMDisk {
     static func attach(snapshotCapacity: UInt64?) throws -> PlatformRAMDisk {
         let sectors: Int
         if let snapshotCapacity {
-            guard snapshotCapacity >= 128 << 20, snapshotCapacity <= 10 << 30 else { throw failure }
+            guard snapshotCapacity >= 128 << 20, snapshotCapacity <= MachineStore.guestSnapshotCapacity else { throw failure }
             sectors = (Int(snapshotCapacity / 4096) - Int.random(in: 0...2048)) * 8
         } else {
             sectors = Int.random(in: 18432...24576) * 8
@@ -545,7 +595,7 @@ private struct PlatformRAMDisk {
         try watcher.run()
     }
 
-    func detach(unmountedOnly: Bool = false) throws {
+    func detach(unmountedOnly: Bool = false, disposableShare: Bool = false) throws {
         let deadline = DispatchTime.now() + .seconds(5)
         var detachAccepted = false
         for delay in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5] {
@@ -556,7 +606,15 @@ private struct PlatformRAMDisk {
                     guard !detachAccepted else { continue }
                     var root = stat()
                     if !unmountedOnly, lstat(mountPoint.path, &root) == 0, root.st_dev == deviceID {
-                        guard unmount(mountPoint.path, 0) == 0 else { continue }
+                        if unmount(mountPoint.path, 0) != 0 {
+                            // VirtioFS can retain read handles after the guest
+                            // loses the share. Only the private copy may be
+                            // discarded. Never force a disk or snapshot off.
+                            guard errno == EBUSY, disposableShare,
+                                  try isAttached(until: deadline),
+                                  lstat(mountPoint.path, &root) == 0, root.st_dev == deviceID,
+                                  unmount(mountPoint.path, MNT_FORCE) == 0 else { continue }
+                        }
                     }
                     guard try isAttached(unmounted: true, until: deadline) else { continue }
                     try Self.run(Self.hdiutil, ["detach", "-quiet", device], until: deadline)

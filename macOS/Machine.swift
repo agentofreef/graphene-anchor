@@ -15,6 +15,70 @@ enum FreezePolicy: String, Codable, CaseIterable {
     case stop, snapshot
 }
 
+enum PhoneDiskFormat: String, Codable {
+    case ga02 = "GA02", ga04 = "GA04", ga05 = "GA05"
+
+    static let newVolumeDefault: Self = .ga05
+
+    var fileName: String {
+        switch self {
+        case .ga02: return PhoneStorage.fileName
+        case .ga04: return PhoneStorage.localFileName
+        case .ga05: return PhoneStorage.sessionFileName
+        }
+    }
+
+    var fileSize: Int64 {
+        switch self {
+        case .ga02, .ga04: return PhoneStorage.fileSize
+        case .ga05: return PhoneStorage.sessionFileSize
+        }
+    }
+
+    var createPermission: PhonePermission {
+        switch self {
+        case .ga02: return .createVolume
+        case .ga04: return .createLocal
+        case .ga05: return .createSession
+        }
+    }
+
+    var openPermission: PhonePermission {
+        switch self {
+        case .ga02: return .openVolume
+        case .ga04: return .openLocal
+        case .ga05: return .openSession
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .ga02: return "GA02 · 手机加解密"
+        case .ga04: return "GA04 · Mac 本地加解密"
+        case .ga05: return "GA05 · Mac 本地整卷加解密"
+        }
+    }
+
+    var notice: String {
+        let scope = "手机独占卷主密钥。批准后 Mac 可读写整个系统盘。"
+        switch self {
+        case .ga02: return scope + "手机不交付页密钥，宿主仍可留存明文。"
+        case .ga04: return scope + "恶意宿主可留存已交付的页密钥和明文，撤权后仍能解密对应页版本。"
+        case .ga05:
+            return scope + "同一卷每次获批后，Mac 独立进程都会收到相同的工作密钥。软件每 2 秒在线验证并限制持有时间，密钥本身不会到期。"
+                + "密钥一旦泄露，撤权后仍可离线解密整卷的历史和后续版本。"
+        }
+    }
+}
+
+// Only an absent format key identifies an unversioned GA02 record. Explicit null is malformed.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: PhoneDiskFormat.Type, forKey key: Key) throws -> PhoneDiskFormat? {
+        guard contains(key) else { return nil }
+        return try decode(type, forKey: key)
+    }
+}
+
 struct MachineSettings: Codable, Equatable {
     var name: String = "我的工作区"
     var sharedNetwork = true
@@ -25,21 +89,37 @@ struct MachineSettings: Codable, Equatable {
     var encryptedDisk: Bool? = nil
     var phoneVolumeID: Data? = nil
     var phoneFingerprint: Data? = nil
+    private(set) var phoneDiskFormat: PhoneDiskFormat? = nil
     var freezePolicy: FreezePolicy? = nil
 
+    var phoneFormat: PhoneDiskFormat { phoneDiskFormat ?? .ga02 }
     var effectiveFreezePolicy: FreezePolicy { freezePolicy ?? .stop }
 
     var volumeLabel: String? {
         phoneVolumeID?.prefix(8).map { String(format: "%02X", $0) }.joined()
     }
 
-    func newPhoneVolume(for phone: PhonePin) throws -> Self {
+    func newPhoneVolume(for phone: PhonePin, format: PhoneDiskFormat = .newVolumeDefault) throws -> Self {
+        guard format == .newVolumeDefault else {
+            throw LabError("新建工作区仅支持 \(PhoneDiskFormat.newVolumeDefault.rawValue)。")
+        }
+        let volume = try PhoneProof.randomBytes()
+        guard volume != phoneVolumeID, volume.contains(where: { $0 != 0 }) else { throw PhoneError.challenge }
         var result = self
         result.encryptedDisk = true
         result.passwordCheck = nil
-        result.phoneVolumeID = try PhoneProof.randomBytes()
+        result.phoneVolumeID = volume
         result.phoneFingerprint = phone.fingerprint
+        result.phoneDiskFormat = format
         return result
+    }
+
+    func requireSameDisk(as original: Self) throws {
+        guard phoneVolumeID != nil, phoneVolumeID == original.phoneVolumeID,
+              phoneFingerprint == original.phoneFingerprint, phoneDiskFormat == original.phoneDiskFormat,
+              encryptedDisk == true, passwordCheck == nil else {
+            throw LabError("不能通过修改配置更换磁盘身份或格式。")
+        }
     }
 
     func requirePhone(_ phone: PhonePin) throws {
@@ -72,7 +152,28 @@ struct MachineRecord: Identifiable, Equatable {
     var id: URL { folder }
     var isEncrypted: Bool { settings.encryptedDisk == true }
     var isPhoneDisk: Bool { settings.phoneVolumeID != nil }
-    var diskURL: URL { folder.appending(path: isPhoneDisk ? PhoneStorage.fileName : isEncrypted ? EncryptedDisk.fileName : "Disk.img") }
+    var hasSavedSnapshot: Bool { identity[folder.appending(path: PhoneSnapshotArchive.name)] != nil }
+
+    func requireSnapshotIdentity() throws {
+        let url = folder.appending(path: PhoneSnapshotArchive.name)
+        guard hasSavedSnapshot, try MachineStore.archiveIdentity(in: folder) == identity[url] else {
+            throw LabError("快照已改变，请刷新工作区。")
+        }
+    }
+
+    func removeSavedSnapshot() throws {
+        guard let original = identity[folder.appending(path: PhoneSnapshotArchive.name)] else {
+            throw PhoneError.order
+        }
+        try PhoneSnapshotArchive.discard(in: folder, expected: (original.device, original.inode))
+    }
+    var diskURL: URL {
+        folder.appending(path: isPhoneDisk ? settings.phoneFormat.fileName : isEncrypted ? EncryptedDisk.fileName : "Disk.img")
+    }
+
+    func matches(_ disk: PhoneDisk) -> Bool {
+        disk.folder == folder && disk.id == settings.phoneVolumeID && disk.format == settings.phoneFormat
+    }
 
     func authorizationScope() throws -> Data {
         guard identity[folder] != nil, identity[diskURL] != nil, let volume = settings.phoneVolumeID else {
@@ -89,10 +190,16 @@ struct MachineRecord: Identifiable, Equatable {
 }
 
 final class MachineStore {
-    static let guestMemorySize: UInt64 = 8 * 1024 * 1024 * 1024
+    static let guestCPUCount: Int = 8
+    static let guestMemorySize: UInt64 = 16 << 30
+    static let guestSnapshotCapacity: UInt64 = guestMemorySize + guestMemorySize / 4
+    static let guestMemoryGiB = guestMemorySize >> 30
+
     struct StagingFolder {
         let url: URL
+        let format: PhoneDiskFormat
         fileprivate let identity: FileIdentity
+        fileprivate var diskIdentity: FileIdentity?
     }
 
     static let firstBootMarkerName = "PendingFirstBoot"
@@ -106,14 +213,26 @@ final class MachineStore {
     private let rootIdentity: FileIdentity
     private let lock: Int32
 
-    init() throws {
+    convenience init() throws {
         guard VZVirtualMachine.isSupported else { throw LabError("此 Mac 不支持硬件虚拟化。") }
         let support = URL.applicationSupportDirectory
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         guard let parent = realpath(support.path, nil) else { throw LabError("无法定位应用支持目录。") }
         defer { free(parent) }
-        root = URL(fileURLWithPath: String(cString: parent), isDirectory: true)
+        let root = URL(fileURLWithPath: String(cString: parent), isDirectory: true)
             .appending(path: "GrapheneAnchorLab", directoryHint: .isDirectory)
+        try self.init(library: root)
+    }
+
+    #if LAB_VOLUME_BACKUP_TESTS
+    convenience init(testRoot: URL) throws {
+        guard try Self.status(testRoot) == nil else { throw PhoneError.order }
+        try self.init(library: testRoot)
+    }
+    #endif
+
+    private init(library: URL) throws {
+        root = library
         bundle = root.appending(path: Self.defaultBundleName, directoryHint: .isDirectory)
         if mkdir(root.path, 0o700) != 0, errno != EEXIST {
             throw LabError("无法创建工作区目录。")
@@ -188,21 +307,34 @@ final class MachineStore {
         return files
     }
 
-    private static func storageFiles(at folder: URL, encrypted: Bool, phone: Bool = false, volume: URL?) throws -> [URL: FileIdentity] {
-        let image = folder.appending(path: EncryptedDisk.fileName)
-        let system = folder.appending(path: PhoneStorage.fileName)
-        if phone {
-            guard volume == nil, encrypted, try status(image) == nil else { throw LabError("检测到混合磁盘格式，拒绝打开。") }
-            for name in machineFiles where try status(folder.appending(path: name)) != nil {
-                throw LabError("手机加密工作区中不允许存在明文的虚拟机文件。")
-            }
-            let file = try requireFile(system)
-            guard file.st_size == PhoneStorage.fileSize, file.st_uid == geteuid(), file.st_mode & 0o7777 == 0o600 else {
-                throw LabError("手机加密系统盘长度或权限异常。")
-            }
-            return [system: FileIdentity(file)]
+    private static func phoneDiskNames(at folder: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.lowercased().hasPrefix("system.ga") }
+    }
+
+    static func requirePhoneDisk(at folder: URL, format: PhoneDiskFormat) throws -> stat {
+        guard try phoneDiskNames(at: folder) == [format.fileName],
+              try status(folder.appending(path: EncryptedDisk.fileName)) == nil else {
+            throw LabError("系统盘缺失、格式不符或混用，必须仅有 \(format.fileName)。")
         }
-        guard try status(system) == nil else { throw LabError("不能将手机加密盘作为旧工作区打开。") }
+        for name in machineFiles where try status(folder.appending(path: name)) != nil {
+            throw LabError("手机授权的工作区中不允许存在明文的虚拟机文件。")
+        }
+        let file = try requireFile(folder.appending(path: format.fileName))
+        guard file.st_size == format.fileSize, file.st_uid == geteuid(), file.st_mode & 0o7777 == 0o600 else {
+            throw LabError("\(format.fileName) 长度或权限异常。")
+        }
+        return file
+    }
+
+    private static func storageFiles(at folder: URL, encrypted: Bool, phone: PhoneDiskFormat? = nil,
+                                     volume: URL?) throws -> [URL: FileIdentity] {
+        let image = folder.appending(path: EncryptedDisk.fileName)
+        if let phone {
+            guard volume == nil, encrypted else { throw LabError("检测到混合磁盘格式，拒绝打开。") }
+            let file = try requirePhoneDisk(at: folder, format: phone)
+            return [folder.appending(path: phone.fileName): FileIdentity(file)]
+        }
+        guard try phoneDiskNames(at: folder).isEmpty else { throw LabError("不能将手机授权盘作为旧工作区打开。") }
         if !encrypted {
             guard volume == nil, try status(image) == nil else { throw LabError("加密盘与配置不符，拒绝以旧格式打开。") }
             return try requireMachineFiles(at: folder)
@@ -255,6 +387,12 @@ final class MachineStore {
         return (data, FileIdentity(attributes))
     }
 
+    static func snapshotNetworkAddress(in folder: URL) throws -> Data {
+        guard let address = try readFile(folder.appending(path: "NetworkMAC"), limit: 17)?.data,
+              address.count == 17 else { throw PhoneError.order }
+        return address
+    }
+
     private static func hasUUID(_ name: String, prefix: String, suffix: String = "") -> Bool {
         guard name.hasPrefix(prefix), suffix.isEmpty || name.hasSuffix(suffix) else { return false }
         let identifier = String(name.dropFirst(prefix.count).dropLast(suffix.count))
@@ -296,8 +434,10 @@ final class MachineStore {
         }
         if let volume = settings.phoneVolumeID {
             guard volume.count == 32, volume.contains(where: { $0 != 0 }), settings.encryptedDisk == true,
-                  settings.phoneFingerprint == nil || settings.phoneFingerprint?.count == 32,
-                  settings.passwordCheck == nil else { throw LabError("手机加密盘标识或配置无效。") }
+                  (settings.phoneFormat == .ga02 && settings.phoneFingerprint == nil) || settings.phoneFingerprint?.count == 32,
+                  settings.passwordCheck == nil else { throw LabError("手机授权盘标识或配置无效。") }
+        } else if settings.phoneDiskFormat != nil {
+            throw LabError("系统盘格式与卷标识不符。")
         } else if settings.encryptedDisk == true && settings.passwordCheck == nil {
             throw LabError("加密工作区缺少密码验证数据。")
         }
@@ -310,6 +450,15 @@ final class MachineStore {
             throw LabError("工作区配置标记无效。")
         }
         return FileIdentity(attributes)
+    }
+
+    // A truncated archive must still be visible for explicit deletion. Never
+    // treat an unreadable snapshot as permission to boot over its disk.
+    fileprivate static func archiveIdentity(in folder: URL) throws -> FileIdentity? {
+        guard try PhoneSnapshotArchive.exists(in: folder) else { return nil }
+        guard let item = try status(folder.appending(path: PhoneSnapshotArchive.name)),
+              isIndependentFile(item), item.st_uid == geteuid() else { throw PhoneError.order }
+        return FileIdentity(item)
     }
 
     private func snapshot(at folder: URL, volume: URL? = nil) throws -> MachineRecord {
@@ -330,8 +479,12 @@ final class MachineStore {
             settings = MachineSettings()
         }
         let files = try Self.storageFiles(at: folder, encrypted: settings.encryptedDisk == true,
-                                          phone: settings.phoneVolumeID != nil, volume: volume)
+                                          phone: settings.phoneVolumeID == nil ? nil : settings.phoneFormat, volume: volume)
         identity.merge(files) { _, new in new }
+        if settings.phoneVolumeID != nil {
+            let archive = folder.appending(path: PhoneSnapshotArchive.name)
+            identity[archive] = try Self.archiveIdentity(in: folder)
+        }
         var record = MachineRecord(folder: folder, settings: settings)
         record.identity = identity
         return record
@@ -443,6 +596,125 @@ final class MachineStore {
         }
     }
 
+    // Cold markers can only be managed on records loaded by snapshot(at:).
+    static func requireBackupFolder(_ record: MachineRecord, directory: stat) throws {
+        guard record.problem == nil, isBundleName(record.folder.lastPathComponent),
+              record.settings.phoneFormat == .ga05, record.settings.phoneVolumeID != nil,
+              FileIdentity(directory) == record.identity[record.folder],
+              directory.st_uid == geteuid(), directory.st_mode & 0o7777 == 0o700,
+              try validated(record.settings) == record.settings else { throw PhoneError.order }
+    }
+
+    static func requireColdSource(_ record: MachineRecord, disk: stat, marker: String) throws -> Bool {
+        let settings = record.folder.appending(path: settingsName)
+        let names = try FileManager.default.contentsOfDirectory(atPath: record.folder.path)
+        let allowed = [PhoneStorage.sessionFileName, settingsName, settingsMarkerName, firstBootMarkerName,
+                       "NetworkMAC", ".DS_Store", marker]
+        guard !record.hasSavedSnapshot, names.allSatisfy(allowed.contains),
+              try archiveIdentity(in: record.folder) == nil,
+              FileIdentity(disk) == record.identity[record.diskURL],
+              FileIdentity(try requirePhoneDisk(at: record.folder, format: .ga05)) == FileIdentity(disk),
+              let file = try readFile(settings, limit: 64 * 1024), file.identity == record.identity[settings],
+              try validated(JSONDecoder().decode(MachineSettings.self, from: file.data)) == record.settings
+        else { throw LabError("系统盘、快照或配置已更改，无法确认工作区已关机。") }
+        for name in names {
+            guard let item = try status(record.folder.appending(path: name)), isIndependentFile(item),
+                  item.st_uid == geteuid() else { throw PhoneError.order }
+        }
+        let required = record.folder.appending(path: settingsMarkerName)
+        guard try settingsMarker(required) == record.identity[required] else { throw PhoneError.order }
+        return try settingsMarker(record.folder.appending(path: firstBootMarkerName)) != nil
+    }
+
+    func requireBackupRoot(_ directory: stat, pin: PhonePin) throws {
+        var current = stat(), held = stat()
+        guard FileIdentity(directory) == rootIdentity, fstat(lock, &held) == 0,
+              lstat(root.appending(path: "machine.lock").path, &current) == 0,
+              Self.isIndependentFile(current), FileIdentity(current) == FileIdentity(held) else {
+            throw LabError("工作区根目录或锁已更改。")
+        }
+        try pin.requireSameDevice(as: phonePin())
+    }
+
+    // Do not use the UI's filtered list. A failed install, delete or restore can
+    // contain the same volume even if its configuration never made it to disk.
+    func restoreNames(excluding volume: Data, staging: URL? = nil) throws -> [String] {
+        let unsafe = LabError("已有同卷工作区，或存在损坏、未完成的工作区，无法安全恢复。")
+        var names = [String]()
+        guard FileIdentity(try Self.requireDirectory(root)) == rootIdentity else { throw unsafe }
+        for leaf in try FileManager.default.contentsOfDirectory(atPath: root.path) {
+            let folder = root.appending(path: leaf, directoryHint: .isDirectory)
+            if folder == staging { continue }
+            if Self.isBundleName(leaf) {
+                let record: MachineRecord
+                do {
+                    record = try snapshot(at: folder)
+                } catch {
+                    throw LabError("无法核对 \(leaf)：\(error.localizedDescription) 请保留原件。仅在确认是未完成的恢复副本后，退出应用并将其移出工作区根目录。")
+                }
+                guard record.settings.phoneVolumeID != volume else { throw unsafe }
+                if record.isPhoneDisk {
+                    let settings = try Self.requireFile(folder.appending(path: Self.settingsName))
+                    guard settings.st_uid == geteuid(), settings.st_mode & 0o400 != 0 else { throw unsafe }
+                }
+                names.append(record.settings.name)
+            } else if Self.hasUUID(leaf, prefix: "Restore-") {
+                throw LabError("发现未完成的恢复目录 \(leaf)。请退出应用，仅将确认未完成的恢复副本移出工作区根目录并保留，再重新恢复。")
+            } else if leaf == "Vault" {
+                let vault = try Self.requireDirectory(folder)
+                guard vault.st_dev == rootIdentity.device, vault.st_uid == geteuid(),
+                      vault.st_mode & 0o7777 == 0o700 else { throw unsafe }
+                // A directory named Vault must not conceal a renamed bundle.
+                for item in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+                    guard item == ".DS_Store" || (item.utf8.count == 32 && item.utf8.allSatisfy({
+                        (48...57).contains($0) || (97...102).contains($0)
+                    })), let file = try Self.status(folder.appending(path: item)), Self.isIndependentFile(file)
+                    else { throw unsafe }
+                }
+            } else {
+                guard ["machine.lock", "phone.pin", "mac-signing.sealed", ".DS_Store"].contains(leaf),
+                      let item = try Self.status(root.appending(path: leaf)), Self.isIndependentFile(item)
+                else { throw unsafe }
+            }
+        }
+        return names
+    }
+
+    func restoreTarget(_ settings: MachineSettings, existing: [String]) throws -> MachineRecord {
+        var result = try Self.validated(settings)
+        guard result == settings, result.phoneFormat == .ga05, result.phoneVolumeID != nil else {
+            throw PhoneError.order
+        }
+        var index = 1
+        while existing.contains(where: { $0.caseInsensitiveCompare(result.name) == .orderedSame }) {
+            let suffix = " (\(index))"
+            var base = String(settings.name.prefix(64 - suffix.count))
+            while base.utf8.count + suffix.utf8.count > 1024 { base.removeLast() }
+            result.name = (base.isEmpty ? "工作区" : base) + suffix
+            index += 1
+        }
+        let leaf = "Workspace-\(UUID().uuidString).bundle"
+        return MachineRecord(folder: root.appending(path: leaf, directoryHint: .isDirectory), settings: result)
+    }
+
+    func restoredRecord(at folder: URL) throws -> MachineRecord { try snapshot(at: folder) }
+
+    // A successful native resume consumes only the snapshot. The mounted
+    // disk, settings and directory must still be the same on clean shutdown.
+    func stoppedRecord(after original: MachineRecord) throws -> MachineRecord {
+        var expected = original
+        expected.identity[original.folder.appending(path: PhoneSnapshotArchive.name)] = nil
+        try requireCurrent(expected)
+        return expected
+    }
+
+    func discardSnapshot(_ record: MachineRecord, authorize: () throws -> Void) throws {
+        try requireCurrent(record)
+        try record.requireSnapshotIdentity()
+        try authorize()
+        try record.removeSavedSnapshot()
+    }
+
     private static func allocatedBytes(at url: URL, device: dev_t) throws -> Int64 {
         guard let entry = try status(url), entry.st_dev == device,
               entry.st_mode & S_IFMT == S_IFDIR || isIndependentFile(entry) else {
@@ -501,6 +773,10 @@ final class MachineStore {
                   FileIdentity(try checkFolder(isolated, temporaryPrefixes: ["Delete-"])) == moved,
                   fstatat(folder, disk, &attributes, AT_SYMLINK_NOFOLLOW) == 0, Self.isIndependentFile(attributes),
                   FileIdentity(attributes) == record.identity[record.diskURL] else { throw changed }
+            if record.isPhoneDisk {
+                let file = try Self.requirePhoneDisk(at: isolated, format: record.settings.phoneFormat)
+                guard FileIdentity(file) == record.identity[record.diskURL] else { throw changed }
+            }
         }
         do {
             try requireIsolated()
@@ -564,19 +840,15 @@ final class MachineStore {
 
     func save(_ settings: MachineSettings, for record: MachineRecord, authorize: () throws -> Void) throws -> MachineRecord {
         try requireCurrent(record)
-        guard record.isPhoneDisk, settings.phoneVolumeID == record.settings.phoneVolumeID,
-              settings.phoneFingerprint == record.settings.phoneFingerprint,
-              settings.encryptedDisk == true, settings.passwordCheck == nil else {
-            throw LabError("不能通过修改配置更换磁盘身份。")
-        }
+        try settings.requireSameDisk(as: record.settings)
         let result = try uniqueSettings(settings, excluding: record.folder)
         try write(result, for: record.folder, authorize: authorize)
         return try snapshot(at: record.folder)
     }
 
     func installationTarget(_ settings: MachineSettings, defaultOnly: Bool) throws -> MachineRecord {
-        guard settings.phoneVolumeID != nil, settings.phoneFingerprint != nil else {
-            throw LabError("新工作区必须绑定手机并使用手机加密磁盘。")
+        guard settings.phoneFormat == .newVolumeDefault, settings.phoneVolumeID != nil, settings.phoneFingerprint != nil else {
+            throw LabError("新工作区必须绑定手机并使用 \(PhoneDiskFormat.newVolumeDefault.rawValue)，不支持时不会退回旧格式。")
         }
         try Self.requireDirectory(root)
         let folder: URL
@@ -589,35 +861,67 @@ final class MachineStore {
         return MachineRecord(folder: folder, settings: try uniqueSettings(settings))
     }
 
-    func createStagingFolder() throws -> StagingFolder {
+    func createStagingFolder(format: PhoneDiskFormat) throws -> StagingFolder {
+        guard format == .newVolumeDefault else { throw PhoneError.order }
         guard FileIdentity(try Self.requireDirectory(root)) == rootIdentity else {
             throw LabError("工作区根目录已更改，请重新打开应用。")
         }
         let staging = root.appending(path: "Install-\(UUID().uuidString)", directoryHint: .isDirectory)
         guard mkdir(staging.path, 0o700) == 0 else { throw LabError("无法创建临时安装目录。") }
         let directory = try checkFolder(staging, temporaryPrefixes: ["Install-"])
-        return StagingFolder(url: staging, identity: FileIdentity(directory))
+        return StagingFolder(url: staging, format: format, identity: FileIdentity(directory))
     }
 
     private func requireStagingFolder(_ staging: StagingFolder) throws {
         let current = try checkFolder(staging.url, temporaryPrefixes: ["Install-"])
-        guard FileIdentity(current) == staging.identity else { throw LabError("临时安装目录已被替换，已停止操作。") }
+        guard FileIdentity(current) == staging.identity, current.st_uid == geteuid(),
+              current.st_mode & 0o7777 == 0o700 else { throw LabError("临时安装目录已更改，已停止操作。") }
+    }
+
+    func identifyInstallationDisk(in staging: inout StagingFolder) throws {
+        try requireStagingFolder(staging)
+        guard staging.diskIdentity == nil else { throw PhoneError.order }
+        staging.diskIdentity = FileIdentity(try Self.requirePhoneDisk(at: staging.url, format: staging.format))
+    }
+
+    func requireInstallationDisk(_ staging: StagingFolder) throws {
+        try requireStagingFolder(staging)
+        let file = try Self.requirePhoneDisk(at: staging.url, format: staging.format)
+        guard FileIdentity(file) == staging.diskIdentity else {
+            throw LabError("安装的系统盘已更改，未发布工作区。")
+        }
     }
 
     func discardStagingFolder(_ staging: StagingFolder) {
         do {
             try requireStagingFolder(staging)
-            try FileManager.default.removeItem(at: staging.url)
+            let names = try FileManager.default.contentsOfDirectory(atPath: staging.url.path)
+            let diskName = staging.format.fileName
+            let allowed = [diskName, Self.settingsName, Self.settingsMarkerName, Self.firstBootMarkerName]
+            for name in names {
+                guard allowed.contains(name), let item = try Self.status(staging.url.appending(path: name)),
+                      Self.isIndependentFile(item), item.st_uid == geteuid(),
+                      name != diskName || staging.diskIdentity == nil || FileIdentity(item) == staging.diskIdentity
+                else { throw LabError("临时安装内容异常，已保留目录。") }
+            }
+            let directory = try Self.pairingDirectory(staging.url, expected: staging.identity)
+            defer { close(directory) }
+            for name in names where unlinkat(directory, name, 0) != 0 { throw LabError("无法清理 \(name)。") }
+            try requireStagingFolder(staging)
+            guard rmdir(staging.url.path) == 0 else { throw LabError("无法移除临时安装目录。") }
         } catch {
             fputs("警告：无法清理临时安装目录：\(error.localizedDescription)\n", stderr)
         }
     }
 
     func publish(_ record: MachineRecord, from installation: StagingFolder, pendingFirstBoot: Bool, link: PhoneBlockLink) throws {
-        try requireStagingFolder(installation)
+        try requireInstallationDisk(installation)
         let staging = installation.url
-        guard record.isPhoneDisk else { throw LabError("不能发布非手机加密的工作区。") }
-        _ = try Self.storageFiles(at: staging, encrypted: true, phone: true, volume: nil)
+        let format = installation.format
+        guard record.settings.phoneFormat == format, link.permission == format.createPermission,
+              link.volume == record.settings.phoneVolumeID, link.phoneFingerprint == record.settings.phoneFingerprint else {
+            throw LabError("安装的 \(format.rawValue) 系统盘与创建授权不符。")
+        }
         let name = record.folder.lastPathComponent
         guard Self.isBundleName(name), record.folder == root.appending(path: name, directoryHint: .isDirectory) else {
             throw LabError("安装路径无效。")
@@ -626,8 +930,12 @@ final class MachineStore {
             try Data().write(to: staging.appending(path: Self.firstBootMarkerName), options: .withoutOverwriting)
         }
         try write(uniqueSettings(record.settings), for: record.folder, staging: staging, authorize: link.check)
-        try requireStagingFolder(installation)
         try record.settings.requirePhone(phonePin())
+        try requireInstallationDisk(installation)
+        guard let saved = try Self.readFile(staging.appending(path: Self.settingsName)),
+              try JSONDecoder().decode(MachineSettings.self, from: saved.data) == record.settings else {
+            throw LabError("安装的系统盘或配置已更改，未发布工作区。")
+        }
         try link.publishInstallation(record.settings) {
             guard renamex_np(staging.path, record.folder.path, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0 else {
                 throw LabError("无法发布工作区，不会覆盖已有环境：\(String(cString: strerror(errno)))")
@@ -701,8 +1009,9 @@ final class MachineStore {
                 throw LabError("已授权的工作区已更改，请重新加载。")
             }
             let saved = current.settings
-            guard let phoneDisk, expected != nil, phoneDisk.id == saved.phoneVolumeID,
-                  phoneDisk.folder == folder, volume == nil else { throw LabError("未连接此工作区的手机加密盘。") }
+            guard let phoneDisk, expected != nil, current.matches(phoneDisk), volume == nil else {
+                throw LabError("已连接的系统盘与工作区身份或格式不符。")
+            }
             guard !sharedNetwork || saved.sharedNetwork else {
                 throw LabError("此工作区已禁用共享网络，请先保存网络设置。")
             }
@@ -710,12 +1019,14 @@ final class MachineStore {
             guard !sharedNetwork else { throw LabError("安装和测量副本不能使用共享网络。") }
             if let phoneDisk {
                 try checkFolder(folder, temporaryPrefixes: ["Install-"])
-                guard phoneDisk.folder == folder, volume == nil else { throw LabError("安装磁盘不符。") }
+                guard phoneDisk.format == .newVolumeDefault, phoneDisk.folder == folder, volume == nil else {
+                    throw LabError("安装必须使用 \(PhoneDiskFormat.newVolumeDefault.rawValue) 系统盘。")
+                }
             } else {
                 try checkFolder(folder, temporaryPrefixes: ["Probe-"])
                 guard volume != nil else { throw LabError("测量必须使用临时加密盘。") }
             }
-            _ = try Self.storageFiles(at: folder, encrypted: true, phone: phoneDisk != nil, volume: volume)
+            _ = try Self.storageFiles(at: folder, encrypted: true, phone: phoneDisk?.format, volume: volume)
         }
         let files = phoneDisk?.platform.folder ?? volume ?? folder
         let diskURL = files.appending(path: "Disk.img")
@@ -739,7 +1050,7 @@ final class MachineStore {
         let config = VZVirtualMachineConfiguration()
         config.platform = platform
         config.bootLoader = VZMacOSBootLoader()
-        config.cpuCount = 4
+        config.cpuCount = Self.guestCPUCount
         config.memorySize = Self.guestMemorySize
         config.graphicsDevices = [graphics]
         config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]

@@ -1,0 +1,57 @@
+#!/bin/bash -p
+set -euo pipefail
+umask 077
+ulimit -c 0
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+if (( $# != 0 )); then
+    echo 'usage: ./macOS/Tests/PersistentSnapshot/run' >&2
+    exit 2
+fi
+[[ $(uname -sm) == 'Darwin arm64' && $EUID != 0 ]] || exit 1
+here=$(cd "$(dirname "$0")" && pwd -P)
+mac=$(cd "$here/../.." && pwd -P)
+kernel=/Applications/Docker.app/Contents/Resources/linuxkit/kernel
+[[ -f "$kernel" && ! -L "$kernel" ]] || exit 1
+[[ -f "$mac/PhoneSnapshotArchive.swift" && ! -L "$mac/PhoneSnapshotArchive.swift" ]] || {
+    echo "PhoneSnapshotArchive.swift is required" >&2
+    exit 1
+}
+
+stage=$(mktemp -d /private/tmp/AnchorPersistent.XXXXXXXX)
+cleanup() {
+    status=$?
+    cd /private/tmp
+    find "$stage" -depth -delete || exit 1
+    [[ ! -e "$stage" && ! -L "$stage" ]] || exit 1
+    if (( status == 0 )); then echo 'PersistentSnapshot PASS (private stage removed)'; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+cd "$stage"
+isolated() {
+    env -i PATH="$PATH" HOME="$stage" TMPDIR="$stage/" LC_ALL=C \
+        ZIG_LOCAL_CACHE_DIR="$stage/local" ZIG_GLOBAL_CACHE_DIR="$stage/global" \
+        CLANG_MODULE_CACHE_PATH="$stage/modules" "$@"
+}
+
+mkdir root root/dev
+isolated timeout -k 5 180 zig cc -target aarch64-linux-musl -static -O3 "$here/guest.c" -o root/init
+chmod 755 root/init
+isolated timeout -k 5 30 hdiutil makehybrid -quiet -iso -o workload.iso root
+chmod 400 workload.iso
+
+sources=("$mac"/{PhoneMemory,BlockBridge,VolatilePlatform,SessionSnapshot,PhoneSnapshotArchive}.swift)
+isolated shasum -a 256 "$mac/PhoneSnapshotArchive.swift" | awk '{print "PhoneSnapshotArchive SHA256=" $1}'
+isolated timeout -k 5 180 xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 \
+    -parse-as-library -O -module-cache-path "$stage/modules" \
+    "${sources[@]}" "$here"/{Bench,ProbeDisk}.swift -o bench
+cat > grants.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>com.apple.security.virtualization</key><true/>
+    <key>com.apple.security.network.client</key><true/>
+</dict></plist>
+PLIST
+isolated timeout -k 5 30 codesign -f -s - --timestamp=none --entitlements grants.plist bench
+isolated ./bench

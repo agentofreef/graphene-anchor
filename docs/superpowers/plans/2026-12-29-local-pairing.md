@@ -29,4 +29,4 @@
 
 - [x] 在 `macOS/PhonePairing.swift`、Android `ApprovalView.kt`、`ApprovalServer.kt` 接通已扫描、核对、拒绝、重新登录和独立在线验证。
 - [x] 运行双方构建、自检、隔离交互和独立审查，更新使用说明和未测边界。
-- [x] 确认设备空闲、签名一致，再按一加、Mac 顺序覆盖部署。不代替用户审批。
+- [x] 确认设备空闲、签名一致，再按 Android 测试机、Mac 顺序覆盖部署。不代替用户审批。

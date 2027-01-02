@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-usb.XXXXXXXX")
+cleanup() {
+    local path
+    for path in "$stage/tests" "$stage/link" "$stage/prepared"/{host.entitlements,embedded.provisionprofile,signer.plist}; do
+        if [[ -f $path || -L $path ]]; then unlink "$path"; fi
+    done
+    if [[ -d $stage/prepared ]]; then rmdir "$stage/prepared"; fi
+    rmdir "$stage"
+}
+trap cleanup EXIT
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library \
+    ../../WorkspaceUSB.swift Tests.swift -o "$stage/tests"
+"$stage/tests"
+cat ../../Tools/USBSigning.swift SigningTests.swift | xcrun swift -swift-version 5 -D USB_SIGNING_TESTS - "$stage"
