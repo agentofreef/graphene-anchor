@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ga-personalization.XXXXXXXX")
 trap 'rm -r "$stage"' EXIT
 xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library -warnings-as-errors \
-    ../../GuestTransfer/Personalization.swift Tests.swift -o "$stage/tests"
+    ../../GuestTransfer/{Personalization,GuestDock}.swift Tests.swift -o "$stage/tests"
 "$stage/tests" --missing-logo
 cp ../../../assets/branding/logo-dark.svg "$stage/AnchorMark.svg"
 "$stage/tests" "$stage/GrapheneAnchor.png"

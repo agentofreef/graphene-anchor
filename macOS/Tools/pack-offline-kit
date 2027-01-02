@@ -1,0 +1,46 @@
+#!/bin/bash
+# Refresh the guest launcher in a local developer kit. Copy only known public
+# package files and their signed metadata, never a user's Homebrew cache.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+if [[ $# != 2 || ! -d $1 || $2 != *.dmg || -e $2 || -L $2 ]]; then
+    echo '用法：pack-offline-kit <已挂载的工具包目录> <新镜像.dmg>' >&2
+    exit 2
+fi
+tools=$(cd "$(dirname "$0")" && pwd -P)
+source_dir=$(cd "$1" && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/ga-offline-kit.XXXXXXXX")
+trap 'rm -r "$work"' EXIT
+kit="$work/kit"
+mkdir "$kit"
+# Pin the macOS 27 arm64 package inventory, independent of the launcher build.
+grep -v -e '  使用说明.txt$' -e '  InitializeDock$' "$source_dir/SHA256SUMS" > "$kit/SHA256SUMS"
+expected=44bb042d0caa5eaf8b621145bdf8ab3118ee72ee12e0e6b668465f7ab844cfc5
+[[ $(shasum -a 256 "$kit/SHA256SUMS" | cut -d' ' -f1) == "$expected" ]] || {
+    echo '工具包的版本或软件清单不匹配。' >&2
+    exit 1
+}
+while IFS= read -r line; do
+    name=${line:66}
+    mkdir -p "$kit/$(dirname "$name")"
+    cp -X "$source_dir/$name" "$kit/$name"
+done < "$kit/SHA256SUMS"
+(cd "$kit"; shasum -a 256 -s -c SHA256SUMS)
+cp -X "$tools/OfflineKit.txt" "$kit/使用说明.txt"
+xcrun swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
+    "$tools/../GuestTransfer/GuestDock.swift" "$tools/InitializeDock.swift" -o "$kit/InitializeDock"
+codesign -f -s - --options runtime --identifier local.grapheneanchor.InitializeDock "$kit/InitializeDock"
+(
+    cd "$kit"
+    shasum -a 256 InitializeDock 使用说明.txt >> SHA256SUMS
+    hash=$(shasum -a 256 SHA256SUMS | cut -d' ' -f1)
+    sed "s/@MANIFEST_SHA256@/$hash/" "$tools/InstallOffline.command.in" > 安装开发工具.command
+    find . -type d -exec chmod 755 {} +
+    find . -type f -exec chmod 644 {} +
+    chmod 755 InitializeDock 安装开发工具.command
+    ./安装开发工具.command --check
+)
+hdiutil create -quiet -srcfolder "$kit" -volname "GrapheneAnchor Tools" -fs HFS+ \
+    -format UDZO -imagekey zlib-level=1 -noanyowners "$2"
+hdiutil verify "$2"

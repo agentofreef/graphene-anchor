@@ -78,6 +78,7 @@ struct SetupReview: View {
     private var reviewing: Bool { installation == nil && outcome == nil && installIssue == nil && results.isEmpty }
     @State private var privacyStatus: String?
     @State private var privacy = false
+    @State private var simplifyDock = false
     @State private var rename = true
     @State private var name = "Mac"
     @State private var applyTools = true
@@ -169,6 +170,12 @@ struct SetupReview: View {
                     }
                 } else if let offer {
                     Section {
+                        Toggle("精简程序坞", isOn: $simplifyDock)
+                    } footer: {
+                        Text("清除固定项目，隐藏最近使用的应用。保留访达、废纸篓和正在运行的应用。")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Section {
                         Toggle("设置电脑名称", isOn: $rename)
                         if rename {
                             TextField("名称", text: $name).textFieldStyle(.roundedBorder)
@@ -233,7 +240,7 @@ struct SetupReview: View {
                     }
                 } else if let offer {
                     Button("确认并应用") { apply(offer) }
-                        .disabled((rename && !SetupClient.validName(name)) || !(rename ||
+                        .disabled((rename && !SetupClient.validName(name)) || !(simplifyDock || rename ||
                             (personalize && (offer.plan.wallpaper || !offer.plan.inputs.isEmpty)) ||
                             (applyTools && offer.network && !offer.plan.tools.isEmpty)))
                         .keyboardShortcut(.defaultAction)
@@ -261,6 +268,7 @@ struct SetupReview: View {
         do {
             let loaded = try await SetupClient.load()
             guard !Task.isCancelled else { return }
+            simplifyDock = GuestDock.shouldOfferByDefault
             offer = loaded
             applyTools = loaded.network
         } catch { issue = error.localizedDescription }
@@ -281,7 +289,7 @@ struct SetupReview: View {
         }
     }
 
-    // A retry never reapplies a computer name, wallpaper or input sources.
+    // Retrying a tool install never replays the guest's personal settings.
     private func apply(_ selection: SetupOffer) {
         guard !busy else { return }
         busy = true
@@ -293,6 +301,7 @@ struct SetupReview: View {
                 guard try await SetupClient.load() == selection else { throw SetupClient.Failure.changed }
                 guard generation == request else { return }
                 var messages = [String]()
+                if let dock = GuestDock.apply(enabled: simplifyDock) { messages.append(dock) }
                 if rename { messages.append(SetupClient.rename(name)) }
                 guard generation == request else { return }
                 if personalize {

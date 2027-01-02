@@ -1,0 +1,20 @@
+GrapheneAnchor 开发工具包 · 第二版 · 2027-01-02
+适用范围为 Apple 芯片上的 macOS 27 虚拟机。保存在宿主 Mac，可重复用于不同的工作区。仅限本机使用，请勿公开分发第三方文件。
+
+如何使用
+1. 在宿主 Mac 的「文件与 USB」里选「从宿主 Mac 导入」，仅选这个 DMG。在手机前台核对并批准。也可以只读共享仅存放此 DMG 的文件夹。
+2. 在客机内双击 DMG，打开「安装开发工具.command」。选择 1 安装 Git、GitHub CLI、Rust（含 Cargo）和 Go。选择 2 还会安装 uv、Python 3.14、Node.js 24 和 npm、jq、ripgrep 和 Zed。
+3. 仅精简程序坞可选 3。选 1 或 2 首次初始化时，默认先精简程序坞，按回车确认或输入 n 跳过。此操作移除固定的应用和文件夹图标，隐藏最近使用的应用，保留访达、废纸篓和正在运行的应用。不会卸载软件、删除文件或修改宿主。重试工具安装不会重置后来固定的图标。
+4. 如果系统打开安装器，请自己核对签名、阅读许可并确认。安装完成后退出安装器。安装脚本不索取密码，不修改 shell 配置，不自动接受许可。完成后打开新终端检查 gh --version、rustc --version、cargo --version 和 go version。
+5. 核对后如需将 Homebrew 的程序放到当前终端路径最前方，可运行
+   export PATH="/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/python@3.14/libexec/bin:/opt/homebrew/bin:$PATH"
+
+Apple 命令行工具
+Apple-CLT-27.3 下保留 Apple 软件更新产品 142-28105 的原始分发清单和全部 9 个已签名组件。系统已有可用的命令行工具时会跳过。更新清单只适用于系统认可的安装请求或旧版本升级，可能不接受全新客机。不要逐个安装目录中的组件，其中包含旧 SDK 清理包。
+若系统不接受更新清单，请从 Apple Developer 的「更多下载」登录下载匹配客机的完整 Command Line Tools for Xcode 27.3 DMG，在宿主保留该文件，只需下载一次。在客机内通过官方安装器安装后再打开工具包。
+https://developer.apple.com/download/all/?q=command%20line%20tools
+
+验证范围
+使用 Homebrew 官方 7.0.25 安装包、Portable Ruby 4.0.10、已签名的 arm64_golden_gate 软件目录、53 个预编译包、各自的来源清单、54 份安装配方和 Zed 1.33.0。Packages.tsv 列出版本和摘要。所有软件包保留各自的原始许可。
+已在禁用网络的测试进程中执行 Homebrew 缓存读取、依赖检查和来源证明验证。未在全新客机内验证整套安装。Apple 安装器、Homebrew 的安装后更新检查、系统安全策略或版本不匹配仍可能需要联网。要完全避免连接互联网，可以先将客机网络设成离线。缺失材料时保留安全校验并停止。
+本工具包单独使用，Mac 的「工作区设置」仍使用原来的联网流程。请勿同时运行两套安装流程。仅准备了工具本身，未包含未来项目的 Cargo crate、Go module、npm 依赖或 GitHub 登录信息。

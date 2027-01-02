@@ -1,0 +1,122 @@
+#!/bin/bash -p
+set -eu
+umask 077
+exec /usr/bin/env -i HOME="$HOME" USER="$(/usr/bin/id -un)" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  LC_ALL=en_US.UTF-8 TERM=xterm-256color /bin/bash -p /dev/fd/3 "$0" "$@" 3<<'OFFLINE_KIT'
+set -euo pipefail
+umask 077
+fail() { echo "$1" >&2; exit 1; }
+cd -P "$(/usr/bin/dirname "$1")"
+here=$PWD
+shift
+check_launcher() {
+    [[ -f SHA256SUMS && ! -L SHA256SUMS && -x InitializeDock && ! -L InitializeDock ]] || fail '缺少初始化工具。'
+    echo '@MANIFEST_SHA256@  SHA256SUMS' | /usr/bin/shasum -a 256 -s -c - || fail "文件清单与工具包不匹配。"
+    /usr/bin/grep -E '^[0-9a-f]{64}  InitializeDock$' SHA256SUMS | /usr/bin/shasum -a 256 -s -c - || fail '初始化工具校验失败。'
+}
+check_media() {
+    echo '正在核对安装包，请稍候…'
+    check_launcher
+    [[ -z "$(/usr/bin/find . -type l -print -quit)" ]] || fail "工具包包含不允许的链接。"
+    /usr/bin/shasum -a 256 -s -c SHA256SUMS || fail "文件缺失或已更改，请重新复制工具包。"
+    local item report
+    for item in Apple-CLT-27.3/*.pkg Homebrew-7.0.25.pkg; do
+        report=$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$item") || fail "签名无效 $item"
+        if [[ "$item" == Homebrew-7.0.25.pkg ]]; then
+            /usr/bin/grep -Eq '^[[:space:]]*1\. Developer ID Installer: Patrick Linnane \(927JGANW46\)$' <<<"$report" || fail "Homebrew 签名不匹配。"
+        else
+            /usr/bin/grep -Eq '^[[:space:]]*1\. Software Update$' <<<"$report" || fail "Apple 签名不匹配。"
+        fi
+        /usr/sbin/spctl --assess --type install "$item" || fail "系统未通过安装包检查 $item"
+    done
+    echo '文件与安装包签名检查通过。'
+}
+if [[ $# == 1 && "$1" == --check ]]; then check_media; exit 0; fi
+[[ $# == 0 ]] || fail '参数无效。'
+model=$(/usr/sbin/sysctl -n hw.model)
+[[ "$model" =~ ^VirtualMac[0-9]+,[0-9]+$ && "$(/usr/bin/uname -m)" == arm64 ]] || fail '请在 Apple 芯片上的 macOS 虚拟机内打开。宿主机未安装任何软件。'
+[[ "$(/usr/bin/sw_vers -productVersion)" == 27.* ]] || fail '此工具包只适用于 macOS 27。'
+[[ "$UID" != 0 && "$UID" == "$EUID" && "$HOME" == "/Users/$USER" && -O "$HOME" && ! -L "$HOME" ]] || fail '请使用客机的普通登录用户。'
+echo '1  Git、GitHub CLI、Rust、Cargo、Go'
+echo '2  上述工具和 uv、Python 3.14、Node.js 24、npm、jq、ripgrep、Zed'
+echo '3  仅精简程序坞'
+echo '选 1 或 2 时，首次安装会先询问是否精简程序坞。'
+read -r -p '请选择 1、2 或 3，直接回车取消  ' choice
+case "$choice" in 1|2|3) ;; *) echo '已取消。'; exit 0;; esac
+if [[ "$choice" == 3 ]]; then
+    check_launcher
+    exec "$here/InitializeDock" --dock-only
+fi
+check_media
+"$here/InitializeDock"
+have_clt() {
+    /usr/bin/xcode-select -p >/dev/null 2>&1 &&
+    /usr/bin/xcrun --find clang >/dev/null 2>&1 &&
+    /usr/bin/xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1
+}
+if ! have_clt; then
+    dist="$here/Apple-CLT-27.3/142-28105.English.dist"
+    if /usr/sbin/installer -pkg "$dist" -target / -showChoicesXML >/dev/null 2>&1; then
+        echo '请在 Apple 安装器内核对许可并确认。完成后退出安装器。'
+        /usr/bin/open -W -n -a /System/Library/CoreServices/Installer.app "$dist" || fail '系统无法打开更新清单，请查看使用说明。'
+    fi
+    have_clt || fail 'Apple 未确认命令行工具可用。请按使用说明先安装 Apple 官方独立 DMG，再重试。'
+fi
+export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+export HOMEBREW_NO_INSECURE_REDIRECT=1 HOMEBREW_FORBID_PACKAGES_FROM_PATHS=1
+export HOMEBREW_NO_INSTALL_CLEANUP=1
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+prefix=/opt/homebrew
+brew="$prefix/bin/brew"
+for config in /etc/homebrew/brew.env "$prefix/etc/homebrew/brew.env" "$HOME/.homebrew/brew.env"; do
+    [[ ! -e "$config" && ! -L "$config" ]] || fail "检测到自定义 Homebrew 配置，已停止。"
+done
+if [[ ! -e "$prefix" && ! -L "$prefix" ]]; then
+    echo '请核对并完成 Homebrew 系统安装，随后退出安装器。'
+    /usr/bin/open -W -n -a /System/Library/CoreServices/Installer.app "$here/Homebrew-7.0.25.pkg"
+fi
+[[ ! -L /opt && -O "$prefix" && ! -L "$prefix" && ! -L "$prefix/bin" && -f "$brew" && -O "$brew" && ! -L "$brew" && -x "$brew" ]] || fail '请先确认客机的标准 Homebrew 安装已完成。'
+origin=$(/usr/bin/git -C "$prefix" config --local --no-includes --get-all remote.origin.url)
+[[ "$origin" == https://github.com/Homebrew/brew || "$origin" == https://github.com/Homebrew/brew.git ]] || fail 'Homebrew 来源不匹配。'
+temp=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)
+[[ "$temp" == /*/ && "$temp" != / && -O "$temp" && -d "$temp" && ! -L "${temp%/}" ]] || fail '无法确认客机临时目录。'
+cache=$(/usr/bin/mktemp -d "${temp}GrapheneAnchorTools.XXXXXXXX")
+identity=$(/usr/bin/stat -f '%d:%i' "$cache")
+cleanup_cache() {
+    if [[ "$cache" == "${temp}GrapheneAnchorTools."???????? && -O "$cache" && -d "$cache" && ! -L "$cache" &&
+          "$(/usr/bin/stat -f '%d:%i' "$cache")" == "$identity" ]]; then
+        /usr/bin/find "$cache" -xdev -depth -delete
+    fi
+}
+trap cleanup_cache EXIT
+export HOMEBREW_CACHE="$cache"
+echo '正在准备客机临时缓存…'
+while IFS= read -r row; do
+    filename=$(printf '%s' "$row" | /usr/bin/cut -c 67-)
+    case "$filename" in HomebrewCache/*) ;; *) continue;; esac
+    dest="$cache/${filename#HomebrewCache/}"
+    /bin/mkdir -p "$(/usr/bin/dirname "$dest")"
+    /bin/cp "$filename" "$dest"
+done < SHA256SUMS
+[[ "$("$brew" --prefix)" == "$prefix" ]] || fail 'Homebrew 安装位置不匹配。'
+export PATH="$prefix/bin:$PATH"
+items=(git gh rust go)
+if [[ "$choice" == 2 ]]; then items+=(uv python@3.14 node@24 jq ripgrep); fi
+formulas=()
+for item in "${items[@]}"; do
+    if [[ ! -e "$prefix/opt/$item" ]]; then formulas+=("homebrew/core/$item"); fi
+done
+want_zed=false
+if [[ "$choice" == 2 && ! -d /Applications/Zed.app ]]; then want_zed=true; fi
+echo '将优先使用已核验的本地软件包，离线时若有缺包请勿跳过校验。'
+if (( ${#formulas[@]} )); then "$brew" fetch --formula --deps --os=golden_gate --arch=arm "${formulas[@]}"; fi
+if [[ "$want_zed" == true ]]; then "$brew" fetch --cask --os=golden_gate --arch=arm homebrew/cask/zed; fi
+if (( ${#formulas[@]} )); then "$brew" install --formula "${formulas[@]}"; fi
+if [[ "$want_zed" == true ]]; then "$brew" install --cask --require-sha homebrew/cask/zed; fi
+for cmd in git gh rustc cargo go; do [[ -x "$prefix/bin/$cmd" ]] || fail "未找到 $cmd，请核对安装结果。"; done
+"$prefix/bin/gh" --version
+"$prefix/bin/rustc" --version
+"$prefix/bin/cargo" --version
+"$prefix/bin/go" version
+echo '安装命令已完成。请阅读使用说明中的 PATH 设置。'
+OFFLINE_KIT

@@ -150,7 +150,7 @@ struct SetupWizard<Source: View, SystemOptions: View>: View {
             }
             Section("首次登录后") {
                 Label("虚拟机访达 → My Shared Files → 工作区设置", systemImage: "gearshape")
-                Text("在客机中确认名称、壁纸、键盘与软件，并按需查看隐私配置。管理员认证仅在客机进行。")
+                Text("首次初始化默认精简程序坞。可在客机中调整此选项，再确认名称、壁纸、键盘与软件。")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

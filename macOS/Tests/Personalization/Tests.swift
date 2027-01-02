@@ -1,6 +1,6 @@
 import AppKit
 
-// Never call apply, even when the tests themselves run inside a VirtualMac.
+// Never invoke a live personalization operation, even in a VirtualMac.
 @main @MainActor
 enum Tests {
     typealias Guest = GuestPersonalization
@@ -15,9 +15,114 @@ enum Tests {
         for model in ["", "Mac99,1", "MacBookPro18,1", "xVirtualMac", "virtualmac"] {
             precondition(!Guest.isGuestModel(model))
         }
+        checkDock()
         checkInputs()
         try checkWallpaper()
-        print("PASS — 模型限制、模拟添加、只读 TIS 查询、壁纸渲染")
+        print("PASS — 模型限制、模拟程序坞设置与重试、模拟添加、只读 TIS 查询、壁纸渲染")
+    }
+
+    static func checkDock() {
+        let setup = "local.grapheneanchor.WorkspaceSetup"
+        let dock = "com.apple.dock"
+        var model = "VirtualMac2,1"
+        var user: uid_t = 501
+        var effective: uid_t = 501
+        var console: uid_t = 501
+        var forced = Set<String>()
+        var blocked = Set<String>()
+        var canRead = true
+        var applyWrites = true
+        var reads = 0
+        var writes = [String]()
+        var refreshes = 0
+        var canRefresh = true
+        let original: [String: Any] = [
+            "persistent-apps": ["Mail"], "persistent-others": ["Downloads"], "show-recents": true,
+            "tilesize": 64, "autohide": true, "static-apps": ["Managed"]
+        ]
+        var preferences: [String: [String: Any]] = [dock: original]
+        let store = GuestDock.Environment(
+            allowed: { GuestDock.eligible(model: model, user: user, effective: effective, console: console) },
+            read: { domain, keys in
+                reads += 1
+                precondition(domain == setup || domain == dock)
+                guard canRead else { return nil }
+                return (preferences[domain] ?? [:]).filter { keys.contains($0.key) }
+            },
+            forced: { _, key in forced.contains(key) },
+            write: { domain, values in
+                writes.append(domain)
+                if domain == dock {
+                    precondition(Set(values.keys) == ["persistent-apps", "persistent-others", "show-recents"])
+                } else {
+                    precondition(domain == setup && values.count == 1)
+                }
+                guard !blocked.contains(domain) else { return false }
+                if applyWrites { preferences[domain, default: [:]].merge(values) { _, new in new } }
+                return true
+            },
+            refresh: { refreshes += 1; return canRefresh }
+        )
+        func offer() -> Bool { GuestDock.shouldOffer(in: store) }
+        func apply(_ enabled: Bool) -> String? { GuestDock.apply(enabled: enabled, in: store) }
+        for invalid in ["", "VirtualMac", "VirtualMacX,Y", "VirtualMac2,1\n", "Mac15,1", "XVirtualMac1,1"] {
+            model = invalid
+            precondition(!offer() && apply(true) != nil && apply(false) == nil)
+        }
+        model = "VirtualMac2,1"
+        user = 0
+        effective = 0
+        console = 0
+        precondition(!offer() && apply(true) != nil)
+        user = 501
+        console = user
+        precondition(!offer() && apply(true) != nil)
+        effective = user
+        console = 502
+        precondition(!offer() && apply(true) != nil)
+        precondition(reads == 0 && writes.isEmpty && refreshes == 0)
+        console = user
+        precondition(offer() && apply(false) == nil && !offer())
+        precondition(writes == [setup] && refreshes == 0 && NSDictionary(dictionary: preferences[dock]!).isEqual(to: original))
+        preferences[setup] = nil
+        writes.removeAll()
+        canRead = false
+        precondition(!offer() && apply(true) != nil && writes.isEmpty)
+        canRead = true
+        for key in ["persistent-apps", "persistent-others", "show-recents", "contents-immutable", "static-only"] {
+            forced = [key]
+            precondition(apply(true) != nil && writes.isEmpty && refreshes == 0)
+        }
+        forced = []
+        preferences[dock]?["contents-immutable"] = true
+        precondition(apply(true)?.contains("已锁定") == true && writes.isEmpty && refreshes == 0)
+        preferences[dock] = original
+        blocked = [dock]
+        precondition(apply(true) != nil && refreshes == 0 && offer())
+        blocked = []
+        applyWrites = false
+        precondition(apply(true) != nil && refreshes == 0 && offer())
+        applyWrites = true
+        writes.removeAll()
+        precondition(apply(true) != nil && !offer())
+        let result = preferences[dock]!
+        precondition((result["persistent-apps"] as? [Any])?.isEmpty == true)
+        precondition((result["persistent-others"] as? [Any])?.isEmpty == true)
+        precondition(result["show-recents"] as? Bool == false)
+        precondition(result["tilesize"] as? Int == 64 && result["autohide"] as? Bool == true)
+        precondition(result["static-apps"] as? [String] == ["Managed"])
+        precondition(writes == [dock, setup] && refreshes == 1)
+        writes.removeAll()
+        precondition(apply(true) != nil && refreshes == 1 && writes.isEmpty)
+        preferences[dock] = original
+        precondition(!offer() && apply(false) == nil && refreshes == 1 && writes.isEmpty)
+        preferences[setup] = nil
+        canRefresh = false
+        precondition(apply(true)?.contains("重新登录") == true && refreshes == 2 && !offer())
+        preferences[setup] = nil
+        blocked = [setup]
+        precondition(apply(false)?.contains("已保留原程序坞") == true && refreshes == 2 && offer())
+        precondition(apply(true)?.contains("未记住") == true && refreshes == 2 && offer())
     }
 
     static func checkInputs() {

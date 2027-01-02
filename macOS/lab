@@ -168,7 +168,7 @@ monitorSources=("$here/GuestSample.swift" "$guestSrc"/{GuestSocket,GuestSampler,
 monitorRequirement='identifier "local.grapheneanchor.WorkspaceMonitor" and info[CFBundleExecutable] = "WorkspaceMonitor"'
 setup=Contents/Resources/WorkspaceSetup.app
 setupLogo="$here/../assets/branding/logo-dark.svg"
-setupSources=("$here/AppVersion.swift" "$here/WorkspaceSetup.swift" "$guestSrc"/{GuestSocket,SetupClient,SetupApp,DeveloperTools,Personalization}.swift)
+setupSources=("$here/AppVersion.swift" "$here/WorkspaceSetup.swift" "$guestSrc"/{GuestSocket,SetupClient,SetupApp,DeveloperTools,Personalization,GuestDock}.swift)
 setupRequirement='identifier "local.grapheneanchor.WorkspaceSetup" and info[CFBundleExecutable] = "WorkspaceSetup"'
 guestRequirement='identifier "local.grapheneanchor.GuestTransfer" and info[CFBundleExecutable] = "GuestTransfer"'
 bind_service_hash() {
